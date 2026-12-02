@@ -18,6 +18,15 @@ The human doesn't know assembly and isn't going to learn it. If the answer is ac
 
 **How time is measured:** from the moment the puzzle is pasted into the AI to the moment it replies with the answer. The times come from the timestamps in the Claude Code session log, not a stopwatch. The time spent submitting the answer on the website isn't counted. A wrong answer is a number the website rejected, and the clock keeps running until the AI produces the accepted one.
 
+## The daily workflow
+
+The whole process is one command, the [`/aoc`](.claude/skills/aoc/SKILL.md) skill for Claude Code:
+
+1. Download the day's input.
+2. Type `/aoc`. The AI picks the day, gets the puzzle, writes the assembly, tests it and prints the answer.
+3. Submit the answer and say whether it was right. The AI records the time and commits.
+4. For part 2, paste the Part Two text with `/aoc`, since the site shows it only to logged-in users.
+
 ## Running
 
 You need Linux on x86-64 and GNU binutils (`as`, `ld`).
@@ -36,6 +45,7 @@ Puzzle inputs are not committed, at the [Advent of Code author's request](https:
 dayNN/part1.s   solution for part 1
 dayNN/part2.s   solution for part 2
 run             builds a solution with as/ld and runs it
+.claude/skills/aoc/   the /aoc skill that runs each day
 inputs/         your puzzle inputs (gitignored)
 build/          build output (gitignored)
 ```
