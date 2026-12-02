@@ -15,6 +15,7 @@ The human doesn't know assembly and isn't going to learn it. If the answer is ac
 | Day | Part 1 | Part 2 | Total | Wrong answers |
 |-----|--------|--------|-------|:-------------:|
 | 1   | ⭐ 56s | ⭐ 13s | 1m 9s | 0             |
+| 2   | ⭐ 31s | ⭐ 18s | 49s   | 0             |
 
 **How time is measured:** from the moment the puzzle is pasted into the AI to the moment it replies with the answer. The times come from the timestamps in the Claude Code session log, not a stopwatch. The time spent submitting the answer on the website isn't counted. A wrong answer is a number the website rejected, and the clock keeps running until the AI produces the accepted one.
 
