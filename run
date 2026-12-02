@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# usage: ./run <day> [part] [input-file]
+set -euo pipefail
+cd "$(dirname "$0")"
+day=$(printf '%02d' "$((10#$1))"); part=${2:-1}
+bin=build/day${day}_part${part}
+mkdir -p build
+as --64 -o "$bin.o" "day$day/part$part.s"
+ld -o "$bin" "$bin.o"
+exec "$bin" "${3:-inputs/day$day.txt}"

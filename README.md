@@ -1,0 +1,39 @@
+# Advent of Code 2026, solved by AI in x86-64 assembly
+
+> **No human wrote, read, or reviewed any code in this repo, and no human read the puzzles.**
+
+This repo is an experiment in solving Advent of Code entirely with AI:
+
+- **The human** pastes each puzzle into the AI without reading it, drops in the puzzle input, and submits whatever number comes back.
+- **The AI** ([Claude Code](https://claude.com/claude-code)) reads the puzzle, picks the approach, writes the solution, tests it, and commits it.
+- **The language** is x86-64 Linux assembly, chosen to be as hard for a human to read as possible. It uses no C library and no runtime: each program opens the input, parses it, solves the puzzle and prints the answer using raw kernel calls. There is no standard library, so every hash map, sort and number parser is written by hand.
+
+The human doesn't know assembly and isn't going to learn it. If the answer is accepted, the code is done.
+
+## Progress
+
+| Day | Part 1 | Part 2 |
+|-----|:------:|:------:|
+| 1   | ⭐     | ⭐     |
+
+## Running
+
+You need Linux on x86-64 and GNU binutils (`as`, `ld`).
+
+```sh
+./run <day> [part] [input-file]
+./run 1          # day 1, part 1, reads inputs/day01.txt
+./run 1 2        # day 1, part 2
+```
+
+Puzzle inputs are not committed, at the [Advent of Code author's request](https://adventofcode.com/about). Put your own input at `inputs/dayNN.txt`.
+
+## Layout
+
+```
+dayNN/part1.s   solution for part 1
+dayNN/part2.s   solution for part 2
+run             builds a solution with as/ld and runs it
+inputs/         your puzzle inputs (gitignored)
+build/          build output (gitignored)
+```
