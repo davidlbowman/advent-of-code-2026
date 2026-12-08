@@ -21,7 +21,7 @@ The human doesn't know assembly and isn't going to learn it. If the answer is ac
 | 5   | ⭐ 55s | ⭐ 24s | 1m 19s | 0             |
 | 6   | ⭐ 1m 8s | ⭐ 1m 14s | 2m 22s | 0             |
 | 7   | ⭐ 1m 24s | ⭐ 2m 24s | 3m 48s | 0             |
-| 8   | ⭐ 31s |        |       | 0             |
+| 8   | ⭐ 31s | ⭐ 39s | 1m 10s | 0             |
 
 **How time is measured:** from the moment the puzzle is pasted into the AI to the moment it replies with the answer. The times come from the timestamps in the Claude Code session log, not a stopwatch. The time spent submitting the answer on the website isn't counted. A wrong answer is a number the website rejected, and the clock keeps running until the AI produces the accepted one.
 
