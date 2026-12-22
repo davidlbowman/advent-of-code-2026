@@ -1,0 +1,408 @@
+/// Day 9: complete a pipe loop from the pieces that are known.
+///
+/// Every edge between two cells is yes, no or unknown. The local rule: a cell has exactly
+/// two yes edges (a wall: none), so two yes make the rest no, and two no the rest yes. Edges
+/// are kept as bit rows, so one step applies the rule to a whole row of cells; rows are swept
+/// down and up while any changes.
+///
+/// Part 2 goes on one cell at a time. The yes edges form paths, and an edge joining both
+/// ends of one path would close a loop too early, so it is a no (unless the path covers
+/// everything). Each path end stores where the other end is.
+namespace day09
+
+const MAXSIDE: u64 = 190
+/// Bytes per edge row: edges above each cell yes, no, then right of each cell yes, no.
+const ROW: u64 = 128
+/// Cells are numbered from here, so 0 is never one.
+const CELL0: u64 = 32
+const CELLS: u64 = 24576
+
+/// By (c ^ c >> 4) & 15. Yes edges: up 1, right 2, down 4, left 8; no edges << 4.
+const SHAPES: [u8; 32] = [
+    0xf0, 0xf0, 0x96, 0xf0, 0x3c, 0xf0, 0xf0, 0xf0, 0xc3, 0xf0, 0xf0, 0xa5, 0x00, 0xf0, 0x69, 0x5a,
+    0xf0, 0xf0, 0x96, 0xf0, 0x3c, 0xf0, 0xf0, 0xf0, 0xc3, 0xf0, 0xf0, 0xa5, 0x00, 0xf0, 0x69, 0x5a,
+]
+/// By yes edges; 0 unless there are two.
+const COSTS: [u8; 16] = [0, 0, 0, 11, 0, 2, 5, 0, 0, 13, 3, 0, 7, 0, 0, 0]
+/// By yes edges: 0x80 if one, 0x40 if none.
+const DEGREE: [u8; 32] = [
+    0x40, 0x80, 0x80, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
+    0x40, 0x80, 0x80, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
+]
+const SPREAD: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3]
+const SELECT: [u8; 32] = [
+    1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+    1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+]
+const COLUMNS: [i16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+@inline(always)
+fn load(b: [u8], at: u64) -> simd<u32, 8> { std.simd.u32x8.load(b, at) }
+
+@inline(always)
+fn any(v: simd<u32, 8>) -> bool { (v == std.simd.u32x8.splat(0)).bitmask() != 0xff }
+
+/// Every bit one column right; `first` enters at column 0.
+@inline(always)
+fn to_right(v: simd<u32, 8>, first: u32) -> simd<u32, 8> {
+    let before: simd<u32, 8> = std.simd.u32x8.from_array([first << 31, v.lane(0), v.lane(1), v.lane(2), v.lane(3), v.lane(4), v.lane(5), v.lane(6)])
+    (v << std.simd.u32x8.splat(1)) | (before >> std.simd.u32x8.splat(31))
+}
+
+@inline(always)
+fn to_left(v: simd<u32, 8>) -> simd<u32, 8> {
+    let after: simd<u32, 8> = std.simd.u32x8.from_array([v.lane(1), v.lane(2), v.lane(3), v.lane(4), v.lane(5), v.lane(6), v.lane(7), 0])
+    (v >> std.simd.u32x8.splat(1)) | (after << std.simd.u32x8.splat(31))
+}
+
+struct Maze {
+    w: u64
+    h: u64
+    walls: u64
+    /// h + 1 rows of ROW bytes, and one to spare
+    edges: [u8; 24576]
+}
+
+@inline(always)
+@overflow(wrap)
+fn read(d: [u8], n: u64) -> Maze {
+    let w: u64 = 0
+    while d[w] != '\n' { w += 1 }
+    let h: u64 = (n + 1) / (w + 1)
+    aoc.check(w > 0 && w <= MAXSIDE && h > 0 && h <= MAXSIDE)
+    let edges: [u8; 24576] = [0u8; 24576]
+    let past: [u32; 8] = [0u32; 8]
+    for i in 0..8 {
+        let from: u64 = i * 32
+        past[i] = if w <= from { 0xffffffff } else if w >= from + 32 { 0 } else { 0xffffffffu32 << (w - from).to_u32() }
+    }
+    let outside: simd<u32, 8> = std.simd.u32x8.from_array(past)
+    let all: simd<u32, 8> = std.simd.u32x8.splat(0xffffffff)
+    std.simd.u32x8.store(all, mut edges, 32)
+    let shapes: simd<u8, 32> = std.simd.u8x32.from_array(SHAPES)
+    let low: simd<u8, 32> = std.simd.u8x32.splat(15)
+    let walls: u64 = 0
+    for r in 0..h {
+        let line: u64 = r * (w + 1)
+        let planes: [u32; 64] = [0u32; 64]
+        let c: u64 = 0
+        while c * 32 < w {
+            let v: simd<u8, 32> = std.simd.u8x32.load(d, line + c * 32)
+            let wall: u64 = (v == std.simd.u8x32.splat('#')).bitmask().to_u64()
+            let left: u64 = w - c * 32
+            if left < 32 { wall = wall & ((1u64 << left) - 1) }
+            walls += wall.popcount()
+            let s: simd<u8, 32> = shapes.swizzle((v ^ (v >> std.simd.u8x32.splat(4))) & low)
+            for k in 0..8 {
+                planes[((7 - k) * 8 + c) & 63] = (s > std.simd.u8x32.splat(127)).bitmask()
+                s = s + s
+            }
+            c += 1
+        }
+        let at: u64 = r * ROW
+        let inside: simd<u32, 8> = ~outside
+        std.simd.u32x8.store(load(edges, at) | (plane(planes, 0) & inside), mut edges, at)
+        std.simd.u32x8.store(load(edges, at + 32) | plane(planes, 4) | outside, mut edges, at + 32)
+        std.simd.u32x8.store((plane(planes, 1) & inside) | to_left(plane(planes, 3) & inside), mut edges, at + 64)
+        std.simd.u32x8.store(plane(planes, 5) | outside | to_left(plane(planes, 7) | outside), mut edges, at + 96)
+        std.simd.u32x8.store(plane(planes, 2) & inside, mut edges, at + ROW)
+        std.simd.u32x8.store(plane(planes, 6) | outside, mut edges, at + ROW + 32)
+    }
+    std.simd.u32x8.store(all, mut edges, h * ROW + 32)
+    Maze { w, h, walls, edges }
+}
+
+@inline(always)
+fn plane(p: [u32; 64], k: u64) -> simd<u32, 8> { std.simd.u32x8.load_slice(p, k * 8) }
+
+/// Applies the local rule everywhere until nothing changes.
+@inline(always)
+@overflow(wrap)
+fn settle(mut m: Maze) {
+    let h: u64 = m.h
+    // rows counted from 1, with a spare one at both ends
+    let dirty: [u8; 256] = [1u8; 256]
+    let down: bool = true
+    let found: bool = true
+    while found {
+        found = false
+        for i in 0..h {
+            let row: u64 = if down { i } else { h - 1 - i }
+            if dirty[(row + 1) & 255] == 0 { continue }
+            dirty[(row + 1) & 255] = 0
+            found = true
+            let at: u64 = row * ROW
+            let uy: simd<u32, 8> = load(m.edges, at)
+            let un: simd<u32, 8> = load(m.edges, at + 32)
+            let dy: simd<u32, 8> = load(m.edges, at + ROW)
+            let dn: simd<u32, 8> = load(m.edges, at + ROW + 32)
+            let ry: simd<u32, 8> = load(m.edges, at + 64)
+            let rn: simd<u32, 8> = load(m.edges, at + 96)
+            let yes: simd<u32, 8> = uy
+            let no: simd<u32, 8> = un
+            loop {
+                let ly: simd<u32, 8> = to_right(ry, 0)
+                let ln: simd<u32, 8> = to_right(rn, 1)
+                // at least two
+                yes = ((uy | dy) & (ry | ly)) | (uy & dy) | (ry & ly)
+                no = ((un | dn) & (rn | ln)) | (un & dn) | (rn & ln)
+                let more_no: simd<u32, 8> = (to_left(yes & ~ly) | (yes & ~ry)) & ~rn
+                let more_yes: simd<u32, 8> = (to_left(no & ~ln) | (no & ~rn)) & ~ry
+                rn = rn | more_no
+                ry = ry | more_yes
+                if !any(more_no | more_yes) { break }
+            }
+            std.simd.u32x8.store(ry, mut m.edges, at + 64)
+            std.simd.u32x8.store(rn, mut m.edges, at + 96)
+            let un2: simd<u32, 8> = un | (yes & ~uy)
+            let uy2: simd<u32, 8> = uy | (no & ~un)
+            let dn2: simd<u32, 8> = dn | (yes & ~dy)
+            let dy2: simd<u32, 8> = dy | (no & ~dn)
+            std.simd.u32x8.store(uy2, mut m.edges, at)
+            std.simd.u32x8.store(un2, mut m.edges, at + 32)
+            std.simd.u32x8.store(dy2, mut m.edges, at + ROW)
+            std.simd.u32x8.store(dn2, mut m.edges, at + ROW + 32)
+            if any((un2 ^ un) | (uy2 ^ uy)) { dirty[row & 255] = 1 }
+            if any((dn2 ^ dn) | (dy2 ^ dy)) { dirty[(row + 2) & 255] = 1 }
+        }
+        down = !down
+    }
+}
+
+/// 32 bits to 32 bytes, all ones where set.
+@inline(always)
+fn expand(bits: u32) -> simd<u8, 32> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(std.simd.u32x8.splat(bits), mut t, 0)
+    let select: simd<u8, 32> = std.simd.u8x32.from_array(SELECT)
+    let v: simd<u8, 32> = std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array(SPREAD)) & select
+    std.simd.u8x32.select(v == select, std.simd.u8x32.splat(255), std.simd.u8x32.splat(0))
+}
+
+/// 32 cells of a row: yes edges in the low half of each byte, no edges in the high half.
+@inline(always)
+fn cells32(m: Maze, row: u64, c: u64, yes: bool) -> simd<u8, 32> {
+    let at: u64 = row * ROW + (if yes { 0 } else { 32 })
+    let i: u64 = at + c / 8
+    let right: u32 = std.bytes.load_u32_le(m.edges, i + 64)
+    let before: u32 = if c == 0 { if yes { 0 } else { 0x80000000 } } else { std.bytes.load_u32_le(m.edges, i + 60) }
+    let left: u32 = (right << 1) | (before >> 31)
+    (expand(std.bytes.load_u32_le(m.edges, i)) & std.simd.u8x32.splat(1))
+        | (expand(right) & std.simd.u8x32.splat(2))
+        | (expand(std.bytes.load_u32_le(m.edges, i + ROW)) & std.simd.u8x32.splat(4))
+        | (expand(left) & std.simd.u8x32.splat(8))
+}
+
+@inline(always)
+@overflow(wrap)
+fn add_score(yes: simd<u8, 32>, c: u64, mut sum: simd<i32, 8>, mut by_column: simd<i32, 8>) {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(yes & std.simd.u8x32.splat(15), mut t, 0)
+    for half in 0..2 {
+        let cost: simd<i16, 16> = std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(COSTS).swizzle(std.simd.u8x16.load(t, half * 16)))
+        let column: simd<i16, 16> = std.simd.i16x16.from_array(COLUMNS) + std.simd.i16x16.splat((c + half * 16).to_i16())
+        sum = sum + cost.madd(std.simd.i16x16.splat(1))
+        by_column = by_column + cost.madd(column)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn row_score(row: u64, sum: simd<i32, 8>, by_column: simd<i32, 8>) -> u64 {
+    sum.reduce_add().to_u64() * (row + 1) + by_column.reduce_add().to_u64() * 1000
+}
+
+/// Sum of cost * (1000 * column + row + 1), counted from 0 and 1, over the solved cells.
+@overflow(wrap)
+pub fn part1(d: [u8], n: u64) -> u64 {
+    let m: Maze = read(d, n)
+    settle(mut m)
+    let total: u64 = 0
+    for r in 0..m.h {
+        let sum: simd<i32, 8> = std.simd.i32x8.splat(0)
+        let by_column: simd<i32, 8> = std.simd.i32x8.splat(0)
+        let c: u64 = 0
+        while c < m.w {
+            add_score(cells32(m, r, c, true), c, mut sum, mut by_column)
+            c += 32
+        }
+        total += row_score(r, sum, by_column)
+    }
+    total
+}
+
+/// What a cell's edges imply: edges to set in the low bits, bit 7 if they become yes.
+@inline(always)
+fn implied(b: u8) -> u8 {
+    let open: u8 = ~(b | (b >> 4)) & 15
+    let yes: u8 = (b & 15).popcount()
+    let no: u8 = (b >> 4).popcount()
+    if open == 0 { 0 } else if yes == 2 { open } else if no == 2 { open | 128 } else { 0 }
+}
+
+@overflow(wrap)
+pub fn part2(d: [u8], n: u64) -> u64 {
+    let m: Maze = read(d, n)
+    settle(mut m)
+    let stride: u64 = (m.w + 31) / 32 * 32
+    aoc.check(stride * m.h + 2 * CELL0 <= CELLS)
+    let cell: [u8; 24576] = [0u8; 24576]
+    // other end of the path that ends here
+    let other: [u16; 24576] = [0u16; 24576]
+    let ends: [u16; 8192] = [0u16; 8192]
+    let count: u64 = 0
+    let degree: simd<u8, 32> = std.simd.u8x32.from_array(DEGREE)
+    for r in 0..m.h {
+        let c: u64 = 0
+        while c < stride {
+            let v: simd<u8, 32> = cells32(m, r, c, true) | (cells32(m, r, c, false) << std.simd.u8x32.splat(4))
+            let at: u64 = CELL0 + r * stride + c
+            std.simd.u8x32.store(v, mut cell, at)
+            let kind: simd<u8, 32> = degree.swizzle(v & std.simd.u8x32.splat(15))
+            let one: u32 = (kind == std.simd.u8x32.splat(0x80)).bitmask()
+            while one != 0 {
+                ends[count] = (at + one.trailing_zeros().to_u64()).to_u16()
+                count += 1
+                one = one & (one - 1)
+            }
+            // an untouched cell is a path of its own
+            let alone: u32 = ((kind == std.simd.u8x32.splat(0x40)) & (v < std.simd.u8x32.splat(0xf0))).bitmask()
+            while alone != 0 {
+                let i: u64 = at + alone.trailing_zeros().to_u64()
+                other[i] = i.to_u16()
+                alone = alone & (alone - 1)
+            }
+            c += 32
+        }
+    }
+    pair_ends(cell, stride, ends[0..count], mut other)
+
+    // yes edges still to come before one path covers every cell
+    let left: u64 = m.w * m.h - m.walls - 1
+    for r in 0..m.h {
+        for k in 0..4 {
+            left -= std.bytes.load_u64_le(m.edges, r * ROW + k * 8).popcount()
+            left -= std.bytes.load_u64_le(m.edges, r * ROW + 64 + k * 8).popcount()
+        }
+    }
+    let rules: [u8; 256] = [0u8; 256]
+    for b in 0..256 { rules[b] = implied(b.to_u8()) }
+    let step: [u64; 4] = [0 - stride, 1, stride, 0 - 1u64]
+    let work: [u16; 4096] = [0u16; 4096]
+    let todo: u64 = 0
+    while count > 0 {
+        // a path end, or what used to be one
+        count -= 1
+        let a: u64 = ends[count].to_u64()
+        let b: u64 = other[a].to_u64()
+        let apart: u64 = b - a
+        let k: u64 = if apart == 1 { 1 } else if apart == step[3] { 3 } else if apart == stride { 2 } else if apart == step[0] { 0 } else { continue }
+        let known: u8 = cell[a] | (cell[a] >> 4)
+        // the last edge completes the loop
+        if (known >> k.to_u8()) & 1 != 0 || left == 0 { continue }
+        cell[a] = cell[a] | (16u8 << k.to_u8())
+        cell[b] = cell[b] | (16u8 << (k ^ 2).to_u8())
+        work[0] = a.to_u16()
+        work[1] = b.to_u16()
+        todo = 2
+        while todo > 0 {
+            todo -= 1
+            let i: u64 = work[todo].to_u64()
+            let set: u8 = rules[cell[i].to_u64()]
+            if set == 0 { continue }
+            let yes: bool = set >= 128
+            for e in 0..4 {
+                if (set >> e.to_u8()) & 1 == 0 { continue }
+                let j: u64 = i + step[e]
+                let shift: u64 = if yes { 0 } else { 4 }
+                cell[i] = cell[i] | (1u8 << (e + shift).to_u8())
+                cell[j] = cell[j] | (1u8 << ((e ^ 2) + shift).to_u8())
+                work[todo] = j.to_u16()
+                todo += 1
+                if yes {
+                    // join the two paths
+                    let p: u16 = other[i]
+                    let q: u16 = other[j]
+                    other[p.to_u64()] = q
+                    other[q.to_u64()] = p
+                    ends[count] = p
+                    count += 1
+                    left -= 1
+                }
+            }
+        }
+    }
+    let total: u64 = 0
+    for r in 0..m.h {
+        let sum: simd<i32, 8> = std.simd.i32x8.splat(0)
+        let by_column: simd<i32, 8> = std.simd.i32x8.splat(0)
+        let c: u64 = 0
+        while c < stride {
+            add_score(std.simd.u8x32.load(cell, CELL0 + r * stride + c), c, mut sum, mut by_column)
+            c += 32
+        }
+        total += row_score(r, sum, by_column)
+    }
+    total
+}
+
+/// Walks every path from one end to the other, six at a time.
+@overflow(wrap)
+fn pair_ends(cell: [u8; 24576], stride: u64, ends: [u16], mut other: [u16; 24576]) {
+    // leaving by a direction bit: change of cell, and the way back in << 16
+    let step: [u32; 32] = [0u32; 32]
+    let s: u32 = stride.to_u32()
+    step[1] = (4u32 << 16) - s
+    step[2] = 1 + (8u32 << 16)
+    step[4] = s + (1u32 << 16)
+    step[8] = (2u32 << 16) - 1
+    // a retired walker circles on cell 0, where nothing is set
+    step[16] = 16u32 << 16
+    let walker: [u32; 6] = [0u32; 6]
+    let from: [u32; 6] = [0u32; 6]
+    let next: u64 = 0
+    let active: u64 = 6
+    for i in 0..6 { start(mut walker[i], mut from[i], ends, other, mut next, mut active) }
+    while active > 0 {
+        for i in 0..6 {
+            let at: u32 = walker[i] & 0xffff
+            let on: u32 = (cell[at.to_u64()] & 15).to_u32() ^ (walker[i] >> 16)
+            if on != 0 {
+                walker[i] = at + step[(on & 31).to_u64()]
+            } else {
+                other[from[i].to_u64()] = at.to_u16()
+                other[at.to_u64()] = from[i].to_u16()
+                start(mut walker[i], mut from[i], ends, other, mut next, mut active)
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn start(mut walker: u32, mut from: u32, ends: [u16], other: [u16; 24576], mut next: u64, mut active: u64) {
+    while next < ends.len() {
+        let e: u16 = ends[next]
+        next += 1
+        // not yet reached from the other side
+        if other[e.to_u64()] == 0 {
+            walker = e.to_u32()
+            from = e.to_u32()
+            return
+        }
+    }
+    walker = 16u32 << 16
+    active -= 1
+}
+
+namespace day09.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => out.push_u64(day09.part1(d, n)) }?
+}
+
+namespace day09.part2
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => out.push_u64(day09.part2(d, n)) }?
+}
