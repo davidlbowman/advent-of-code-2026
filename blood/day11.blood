@@ -1,0 +1,248 @@
+/// Day 11: a program of conditional additions and negations on one accumulator.
+namespace day11
+
+/// Stands in for infinity.
+const WIDE: i64 = 1152921504606846976
+
+/// acc = sign(acc) + x, if low <= acc <= high
+@derive(Copy)
+struct Step {
+    x: i64
+    low: i64
+    high: i64
+    negate: bool
+}
+
+@inline(always)
+@overflow(wrap)
+fn int(d: [u8], mut at: u64) -> i64 {
+    let minus: bool = d[at] == '-'
+    if minus { at += 1 }
+    let x: i64 = 0
+    loop {
+        // up to 8 digits at once
+        let word: u64 = std.bytes.load_u64_le(d, at) ^ 0x3030303030303030
+        let stop: u64 = ((word + 0x7676767676767676) | word) & 0x8080808080808080
+        let bits: u64 = stop.trailing_zeros() & 0x78
+        if bits == 0 { break }
+        at += bits >> 3
+        let v: u64 = word << (64 - bits)
+        v = ((v * 2561) >> 8) & 0x00ff00ff00ff00ff
+        v = ((v * 6553601) >> 16) & 0x0000ffff0000ffff
+        v = (v * 42949672960001) >> 32
+        x = x * TENS[(bits >> 3) & 15] + v.to_i64()
+        if bits < 64 { break }
+    }
+    if minus { 0 - x } else { x }
+}
+
+const TENS: [i64; 16] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 0, 0, 0, 0, 0, 0, 0]
+
+@inline(always)
+@overflow(wrap)
+fn instruction(d: [u8], mut at: u64) -> Step {
+    // "acc = acc + X" or "acc = X - acc"
+    let negate: bool = d[at + 6] != 'a'
+    at += if negate { 6 } else { 12 }
+    let s: Step = Step { x: int(d, mut at), low: 0 - 2 * WIDE, high: 2 * WIDE, negate }
+    if negate { at += 6 }
+    if d[at] == ' ' {
+        // " if acc < Y"
+        let less: bool = d[at + 8] == '<'
+        at += 10
+        let y: i64 = int(d, mut at)
+        if less { s.high = y - 1 } else { s.low = y + 1 }
+    }
+    at += 1
+    s
+}
+
+@overflow(wrap)
+pub fn part1(d: [u8], n: u64) -> i64 {
+    let acc: i64 = 2026
+    let at: u64 = 0
+    while at < n {
+        let s: Step = instruction(d, mut at)
+        let moved: i64 = (if s.negate { 0 - acc } else { acc }) + s.x
+        // whether a condition holds is a coin toss: no branch
+        let holds: i64 = if acc >= s.low && acc <= s.high { -1 } else { 0 }
+        acc = acc ^ ((acc ^ moved) & holds)
+    }
+    acc
+}
+
+@derive(Copy)
+struct Span {
+    lo: i64
+    hi: i64
+}
+
+/// Sorted, disjoint intervals, or pieces of the number line.
+struct Spans {
+    len: u64
+    all: [Span; 1024]
+}
+
+@inline(always)
+fn one(s: Span) -> Spans {
+    let v: Spans = Spans { len: 1, all: [Span { lo: 0, hi: 0 }; 1024] }
+    v.all[0] = s
+    v
+}
+
+/// How many starting values end at 2026. Working back, the values that still reach it are
+/// a sorted list of intervals; working forward, the number line is cut into pieces that
+/// each move rigidly. Both multiply, so meet in the middle: always advance the shorter
+/// list, then count how much of each piece lands in the set.
+@overflow(wrap)
+pub fn part2(d: [u8], n: u64) -> u64 {
+    let program: [Step; 512] = [Step { x: 0, low: 0, high: 0, negate: false }; 512]
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        program[last] = instruction(d, mut at)
+        last += 1
+    }
+    let first: u64 = 0
+    let pieces: Spans = one(Span { lo: 0 - WIDE, hi: WIDE })
+    let set: Spans = one(Span { lo: 2026, hi: 2026 })
+    let spare: Spans = one(Span { lo: 0, hi: 0 })
+    let swapped: bool = false
+    while first < last {
+        let len: u64 = if swapped { spare.len } else { set.len }
+        if len == 0 { return 0 }
+        if pieces.len <= len {
+            forward(mut pieces, program[first])
+            first += 1
+        } else {
+            last -= 1
+            if swapped { backward(spare, mut set, program[last]) } else { backward(set, mut spare, program[last]) }
+            swapped = !swapped
+        }
+    }
+    if swapped { count(pieces, spare) } else { count(pieces, set) }
+}
+
+/// Values in the pieces that land in the set.
+@overflow(wrap)
+fn count(pieces: Spans, set: Spans) -> u64 {
+    if set.len == 0 { return 0 }
+    // values in earlier intervals
+    let before: [i64; 1024] = [0i64; 1024]
+    let sum: i64 = 0
+    for i in 0..set.len {
+        before[i] = sum
+        sum += set.all[i].hi - set.all[i].lo + 1
+    }
+    let total: i64 = 0
+    for p in pieces.all[0..pieces.len] { total += up_to(set, before, p.hi) - up_to(set, before, p.lo - 1) }
+    total.to_u64()
+}
+
+/// Values in the set that are at most `x`.
+@inline(always)
+@overflow(wrap)
+fn up_to(set: Spans, before: [i64; 1024], x: i64) -> i64 {
+    let base: u64 = 0
+    let len: u64 = set.len
+    while len > 1 {
+        let half: u64 = len >> 1
+        base = if set.all[(base + half) & 1023].lo <= x { base + half } else { base }
+        len -= half
+    }
+    let s: Span = set.all[base & 1023]
+    if s.lo > x { return 0 }
+    before[base & 1023] + (if s.hi < x { s.hi } else { x }) - s.lo + 1
+}
+
+/// Moves the pieces that meet the condition, splitting those that straddle it.
+@inline(always)
+@overflow(wrap)
+fn forward(mut pieces: Spans, s: Step) {
+    let n: u64 = pieces.len
+    for i in 0..n {
+        let p: Span = pieces.all[i & 1023]
+        if p.hi < s.low || p.lo > s.high { continue }
+        if p.lo < s.low {
+            pieces.all[pieces.len] = Span { lo: p.lo, hi: s.low - 1 }
+            pieces.len += 1
+            p.lo = s.low
+        }
+        if p.hi > s.high {
+            pieces.all[pieces.len] = Span { lo: s.high + 1, hi: p.hi }
+            pieces.len += 1
+            p.hi = s.high
+        }
+        pieces.all[i & 1023] = if s.negate { Span { lo: s.x - p.hi, hi: s.x - p.lo } } else { Span { lo: p.lo + s.x, hi: p.hi + s.x } }
+    }
+}
+
+/// The set before a step: what the condition leaves alone on one side of the threshold,
+/// what the step moves there on the other, each already in order.
+@inline(always)
+@overflow(wrap)
+fn backward(set: Spans, mut out: Spans, s: Step) {
+    out.len = 0
+    if s.low > 0 - 2 * WIDE { part(set, mut out, false, 0, 0 - 4 * WIDE, s.low - 1) }
+    part(set, mut out, s.negate, s.x, s.low, s.high)
+    if s.high < 2 * WIDE { part(set, mut out, false, 0, s.high + 1, 4 * WIDE) }
+}
+
+/// Appends the values from lo to hi that end up in the set as v + x or x - v.
+@inline(always)
+@overflow(wrap)
+fn part(set: Spans, mut out: Spans, negate: bool, x: i64, lo: i64, hi: i64) {
+    let n: u64 = set.len
+    let at: u64 = out.len
+    // only the first and the last need clipping, and only the first can touch its predecessor
+    let i: u64 = 0
+    while i < n {
+        let p: Span = before_step(set, n, negate, x, i)
+        if p.hi >= lo { break }
+        i += 1
+    }
+    if i == n { return }
+    let first: Span = before_step(set, n, negate, x, i)
+    if first.lo > hi { return }
+    if first.lo < lo { first.lo = lo }
+    if at > 0 && out.all[(at - 1) & 1023].hi + 1 == first.lo {
+        at -= 1
+        first.lo = out.all[at & 1023].lo
+    }
+    out.all[at] = first
+    at += 1
+    i += 1
+    while i < n {
+        let p: Span = before_step(set, n, negate, x, i)
+        if p.lo > hi { break }
+        out.all[at] = p
+        at += 1
+        i += 1
+    }
+    if out.all[(at - 1) & 1023].hi > hi { out.all[(at - 1) & 1023].hi = hi }
+    out.len = at
+}
+
+@inline(always)
+@overflow(wrap)
+fn before_step(set: Spans, n: u64, negate: bool, x: i64, i: u64) -> Span {
+    if negate {
+        let v: Span = set.all[(n - 1 - i) & 1023]
+        Span { lo: x - v.hi, hi: x - v.lo }
+    } else {
+        let v: Span = set.all[i & 1023]
+        Span { lo: v.lo - x, hi: v.hi - x }
+    }
+}
+
+namespace day11.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => out.push_i64(day11.part1(d, n)) }?
+}
+
+namespace day11.part2
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => out.push_u64(day11.part2(d, n)) }?
+}
