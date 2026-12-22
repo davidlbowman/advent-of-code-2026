@@ -1,0 +1,80 @@
+/// Day 1: histogram the IDs, then multiply the three most (part 1) or least (part 2)
+/// frequent ones. Runs of 3-digit lines are converted eight at a time.
+namespace day01
+
+@overflow(wrap)
+@inline(always)
+fn histogram(d: [u8], n: u64, mut counts: [u32; 1024]) {
+    let at: u64 = 0
+    while at < n {
+        while at + 32 <= n && aoc.mask32(d, at, '\n') == 0x88888888 {
+            // lanes "ab", "c\n": 100a + c, then 10b
+            let v: simd<i16, 16> = std.simd.i16x16.load(d, at)
+            let nib: simd<i16, 16> = std.simd.i16x16.splat(15)
+            let ac: simd<i32, 8> = std.simd.i16x16.madd(v & nib, std.simd.i16x16.from_array([100i16, 1, 100, 1, 100, 1, 100, 1, 100, 1, 100, 1, 100, 1, 100, 1]))
+            let b: simd<i32, 8> = std.simd.i16x16.madd((v >> std.simd.i16x16.splat(8)) & nib, std.simd.i16x16.from_array([10i16, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 0]))
+            let ids: [i32; 8] = (ac + b).to_array()
+            for k in 0..8 { counts[(ids[k] & 1023).to_u64()] += 1 }
+            at += 32
+        }
+        while at < n && d[at].wrapping_sub('0') >= 10 { at += 1 }
+        if at < n {
+            let id: u64 = aoc.number(d, mut at)
+            aoc.check(id < 1024)
+            counts[id & 1023] += 1
+        }
+    }
+}
+
+/// Product of the three IDs with the smallest key: `-count` (most) or `count - 1`
+/// (least), both wrapped so that an ID that never appears sorts last.
+@overflow(wrap)
+pub fn solve(d: [u8], n: u64, most: bool) -> u64 {
+    let counts: [u32; 1024] = [0u32; 1024]
+    histogram(d, n, mut counts)
+    let k1: u32 = 0xffffffff
+    let k2: u32 = 0xffffffff
+    let k3: u32 = 0xffffffff
+    let a: u64 = 0
+    let b: u64 = 0
+    let c: u64 = 0
+    let one: simd<u32, 8> = std.simd.u32x8.splat(1)
+    let at: u64 = 0
+    while at < 1024 {
+        let v: simd<u32, 8> = std.simd.u32x8.load_slice(counts, at)
+        let key: simd<u32, 8> = if most { std.simd.u32x8.splat(0) - v } else { v }
+        let m: u32 = ((key - one) < std.simd.u32x8.splat(k3)).bitmask()
+        while m != 0 {
+            let id: u64 = at + m.trailing_zeros().to_u64()
+            m = m & (m - 1)
+            let x: u32 = counts[id & 1023]
+            let k: u32 = (if most { 0 - x } else { x }) - 1
+            if k < k3 {
+                k3 = k
+                c = id
+                if k3 < k2 {
+                    std.mem.swap(mut k3, mut k2)
+                    std.mem.swap(mut c, mut b)
+                    if k2 < k1 {
+                        std.mem.swap(mut k2, mut k1)
+                        std.mem.swap(mut b, mut a)
+                    }
+                }
+            }
+        }
+        at += 8
+    }
+    a * b * c
+}
+
+namespace day01.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => out.push_u64(day01.solve(d, n, true)) }?
+}
+
+namespace day01.part2
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => out.push_u64(day01.solve(d, n, false)) }?
+}
