@@ -1,0 +1,194 @@
+/// Day 4: the smallest period consistent with the known symbols ('?' is anything).
+namespace day04
+
+const SHIFT_1_4: [u8; 32] = [1, 2, 3, 4, 5, 6, 7, 255, 2, 3, 4, 5, 6, 7, 255, 255, 3, 4, 5, 6, 7, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255]
+const SHIFT_5_7: [u8; 32] = [5, 6, 7, 255, 255, 255, 255, 255, 6, 7, 255, 255, 255, 255, 255, 255, 7, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+/// Period by the set of distances (bit d - 1) at which two known symbols disagree.
+const PERIOD: [u8; 128] = [1, 2, 3, 3, 2, 2, 4, 4, 3, 3, 3, 3, 5, 5, 5, 5, 2, 2, 3, 3, 2, 2, 4, 4, 3, 3, 3, 3, 6, 6, 6, 6, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 7, 7, 7, 7, 7, 7, 7, 7, 2, 2, 3, 3, 2, 2, 4, 4, 3, 3, 3, 3, 5, 5, 5, 5, 2, 2, 3, 3, 2, 2, 4, 4, 3, 3, 3, 3, 6, 6, 6, 6, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8]
+
+/// Bit i is set when the 8 bytes of group i hold a lane that is not set in `ok`.
+@inline(always)
+@overflow(wrap)
+fn bad_groups(ok: u32) -> u32 {
+    let x: u32 = ~ok
+    x = x | (x >> 4)
+    x = x | (x >> 2)
+    x = (x | (x >> 1)) & 0x01010101
+    (x * 0x10204080) >> 28
+}
+
+/// Same or unknown.
+@inline(always)
+fn agree(a: simd<u8, 32>, b: simd<u8, 32>) -> u32 {
+    let zero: simd<u8, 32> = std.simd.u8x32.splat(0)
+    ((a == b) | (a.min(b) == zero)).bitmask()
+}
+
+fn long_line(line: [u8]) -> u64 {
+    let p: u64 = 1
+    while p < line.len() {
+        let good: bool = true
+        let m: u64 = p
+        while good && m < line.len() {
+            for i in 0..line.len() - m {
+                if line[i] != line[i + m] && line[i] != '?' && line[i + m] != '?' { good = false }
+            }
+            m += p
+        }
+        if good { break }
+        p += 1
+    }
+    p
+}
+
+/// Lines of up to 8 symbols test all seven distances at once.
+@overflow(wrap)
+pub fn part1(d: [u8], n: u64) -> u64 {
+    let total: u64 = 0
+    let start: u64 = 0
+    let at: u64 = 0
+    let s1: simd<u8, 32> = std.simd.u8x32.from_array(SHIFT_1_4)
+    let s2: simd<u8, 32> = std.simd.u8x32.from_array(SHIFT_5_7)
+    let twice: simd<u8, 32> = std.simd.u8x32.from_array([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7])
+    while at < n {
+        let ends: u64 = aoc.mask64(d, at, '\n')
+        if n - at <= 64 && d[n - 1] != '\n' {
+            // the last line may lack its newline
+            if n - at < 64 { ends = ends | (1u64 << (n - at)) }
+        }
+        while ends != 0 {
+            let end: u64 = at + ends.trailing_zeros()
+            ends = ends & (ends - 1)
+            let len: u64 = end - start
+            if len - 1 < 8 {
+                let word: u64 = std.bytes.load_u64_le(d, start) & (0xffffffffffffffffu64 >> (64 - 8 * len))
+                // unknown -> 0: 0x3f is the only symbol below 0x40
+                let known: u64 = ((word >> 6) & 0x0101010101010101) * 255
+                word = word & known
+                let half: simd<u8, 32> = spread(word).swizzle(twice)
+                let bad: u32 = bad_groups(agree(half, half.swizzle(s1))) | (bad_groups(agree(half, half.swizzle(s2))) << 4)
+                total += PERIOD[(bad & 127).to_u64()].to_u64()
+            } else if len > 8 && len < 1048576 {
+                total += long_line(d[start..end])
+            }
+            start = end + 1
+        }
+        at += 64
+    }
+    total
+}
+
+@inline(always)
+fn spread(word: u64) -> simd<u8, 32> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(std.simd.u32x8.from_array([word.to_u32(), (word >> 32).to_u32(), 0, 0, word.to_u32(), (word >> 32).to_u32(), 0, 0]), mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+const JOINED: u64 = 32768
+
+/// All lines joined into one string. Almost every wrong period dies in the first 32
+/// symbols; one that survives is checked at every multiple.
+pub fn part2(mut d: [u8], n: u64) -> u64 {
+    if n + 128 > JOINED { return join_in_place(mut d, n) }
+    let text: [u8; 32768] = [0u8; 32768]
+    let len: u64 = join(d, n, mut text)
+    smallest_period(text, len)
+}
+
+@inline(always)
+@overflow(wrap)
+fn join(d: [u8], n: u64, mut text: [u8; 32768]) -> u64 {
+    let len: u64 = 0
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let ends: u64 = aoc.mask64(d, at, '\n')
+        if at + 64 >= n && d[n - 1] != '\n' && n - at < 64 { ends = ends | (1u64 << (n - at)) }
+        while ends != 0 {
+            // what is copied past the end of a line, the next one overwrites
+            let end: u64 = at + ends.trailing_zeros()
+            ends = ends & (ends - 1)
+            let k: u64 = 0
+            while start + k < end {
+                std.simd.u8x32.store(std.simd.u8x32.load(d, start + k), mut text, len + k)
+                k += 32
+            }
+            len += end - start
+            start = end + 1
+        }
+        at += 64
+    }
+    if start < n {
+        // a last line that ends exactly with a block
+        std.slice.copy_bytes(mut text[len..len + n - start], d[start..n])
+        len += n - start
+    }
+    finish(mut text, len)
+    len
+}
+
+/// Everything after the string is unknown.
+@inline(always)
+fn finish(mut text: [u8], len: u64) {
+    let any: simd<u8, 32> = std.simd.u8x32.splat('?')
+    std.simd.u8x32.store(any, mut text, len)
+    std.simd.u8x32.store(any, mut text, len + 32)
+}
+
+@overflow(wrap)
+fn join_in_place(mut d: [u8], n: u64) -> u64 {
+    let len: u64 = 0
+    for i in 0..n {
+        if d[i] != '\n' {
+            d[len] = d[i]
+            len += 1
+        }
+    }
+    finish(mut d, len)
+    smallest_period(d, len)
+}
+
+@inline(always)
+@overflow(wrap)
+fn smallest_period(s: [u8], len: u64) -> u64 {
+    let any: simd<u8, 32> = std.simd.u8x32.splat('?')
+    let first: simd<u8, 32> = std.simd.u8x32.load(s, 0)
+    let p: u64 = 1
+    while p < len {
+        let b: simd<u8, 32> = std.simd.u8x32.load(s, p)
+        if ((first == b) | (first.min(b) == any)).bitmask() == 0xffffffff && fits(s, len, p) { break }
+        p += 1
+    }
+    p
+}
+
+@inline(never)
+@overflow(wrap)
+fn fits(s: [u8], len: u64, p: u64) -> bool {
+    let any: simd<u8, 32> = std.simd.u8x32.splat('?')
+    let m: u64 = p
+    while m < len {
+        let i: u64 = 0
+        while i + m < len {
+            let a: simd<u8, 32> = std.simd.u8x32.load(s, i)
+            let b: simd<u8, 32> = std.simd.u8x32.load(s, i + m)
+            if ((a == b) | (a.min(b) == any)).bitmask() != 0xffffffff { return false }
+            i += 32
+        }
+        m += p
+    }
+    true
+}
+
+namespace day04.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => out.push_u64(day04.part1(d, n)) }?
+}
+
+namespace day04.part2
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => out.push_u64(day04.part2(mut d, n)) }?
+}
