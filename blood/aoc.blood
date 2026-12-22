@@ -1,0 +1,146 @@
+/// Shared by every day: read the input, print the answer, and the byte-level helpers.
+namespace aoc
+
+/// Bytes past the end of the input that a solver may read (as zeros).
+pub const PAD: u64 = 128
+
+/// Largest input, with its padding.
+const LARGEST: u64 = 1048576
+
+/// Runs a solver on the file named by the first argument and prints what it wrote. With
+/// `--time` as the last argument, prints the nanoseconds from `t0` to the answer instead.
+///
+/// The input goes straight into a fixed buffer, and the solvers stay off the heap unless an
+/// input is unusually large: setting it up on the first allocation takes longer than most of
+/// the puzzles, and so does touching memory for nothing (hence `run_small`).
+///
+/// `t0` is when the program started. It comes from outside because the buffer in here is
+/// cleared on entry, and that is part of the work.
+@inline(never)
+pub fn run(t0: u64, solve: (mut [u8], u64, mut Out) -> ()) needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    let d: [u8; 32768] = [0u8; 32768]
+    read_and_solve(t0, mut d, solve)?
+}
+
+/// The same for inputs that are normally below 8 KiB.
+@inline(never)
+pub fn run_small(t0: u64, solve: (mut [u8], u64, mut Out) -> ()) needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    let d: [u8; 8192] = [0u8; 8192]
+    read_and_solve(t0, mut d, solve)?
+}
+
+fn read_and_solve(t0: u64, mut d: [u8], solve: (mut [u8], u64, mut Out) -> ()) needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    let fd: i32 = std.os.Libc.open(arg(0), 0, 0)?
+    let room: u64 = d.len() - PAD
+    let n: u64 = fill(fd, mut d[0..room])?
+    let out: Out = Out { len: 0, bytes: [0u8; 256] }
+    if n < room {
+        solve(mut d[0..n + PAD], n, mut out)
+    } else {
+        let big: Vec<u8> = Vec.filled(LARGEST, 0)
+        std.slice.copy_bytes(mut big[0..n], d[0..n])
+        n += fill(fd, mut big[n..LARGEST - PAD])?
+        check(n < LARGEST - PAD)
+        solve(mut big[0..n + PAD], n, mut out)
+    }
+    if arg(1) == "--time" || arg(5) == "--time" {
+        let t: u64 = std.perf.now_ns() - t0
+        out.len = 0
+        out.push_u64(t)
+    }
+    out.push_byte('\n')
+    let _ = std.os.Libc.write(1, out.bytes[0..out.len])?
+}
+
+/// Reads until the end of the file or of the buffer.
+fn fill(fd: i32, mut d: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let n: u64 = 0
+    let room: u64 = d.len()
+    while n < room {
+        let got: i64 = std.os.Libc.read(fd, mut d[n..room])?
+        if got <= 0 { break }
+        n += got.to_u64()
+    }
+    n
+}
+
+/// The answer.
+pub struct Out {
+    len: u64
+    bytes: [u8; 256]
+}
+
+@overflow(wrap)
+pub fn Out.push_byte(mut o: Out, b: u8) {
+    o.bytes[o.len] = b
+    o.len += 1
+}
+
+@overflow(wrap)
+pub fn Out.push_u64(mut o: Out, x: u64) {
+    let digits: u64 = 1
+    let y: u64 = x / 10
+    while y != 0 {
+        digits += 1
+        y = y / 10
+    }
+    let at: u64 = o.len + digits
+    o.len = at
+    y = x
+    for _ in 0..digits {
+        at -= 1
+        o.bytes[at] = '0' + (y % 10).to_u8()
+        y = y / 10
+    }
+}
+
+@overflow(wrap)
+pub fn Out.push_i64(mut o: Out, x: i64) {
+    if x < 0 {
+        o.push_byte('-')
+        o.push_u64((0 - x).to_u64())
+    } else {
+        o.push_u64(x.to_u64())
+    }
+}
+
+/// Command-line argument `i`, or "".
+pub fn arg(i: u64) -> str needs { std.sys.Env } {
+    match std.sys.Env.arg(i) {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+/// Stops the program when an input is outside what a solver supports.
+pub fn check(ok: bool) requires ok {}
+
+/// Bit `i` is set where byte `at + i` equals `c`.
+@inline(always)
+pub fn mask32(d: [u8], at: u64, c: u8) -> u32 {
+    (std.simd.u8x32.load(d, at) == std.simd.u8x32.splat(c)).bitmask()
+}
+
+@inline(always)
+pub fn mask64(d: [u8], at: u64, c: u8) -> u64 {
+    mask32(d, at, c).to_u64() | (mask32(d, at + 32, c).to_u64() << 32)
+}
+
+/// Unsigned number at `at`, which moves past its digits.
+@inline
+@overflow(wrap)
+pub fn number(d: [u8], mut at: u64) -> u64 {
+    let x: u64 = 0
+    while at < d.len() && d[at].wrapping_sub('0') < 10 {
+        x = x * 10 + (d[at] - '0').to_u64()
+        at += 1
+    }
+    x
+}
+
+/// Next unsigned number at or after `at`.
+@inline
+pub fn next_number(d: [u8], mut at: u64) -> u64 {
+    while d[at].wrapping_sub('0') >= 10 { at += 1 }
+    number(d, mut at)
+}

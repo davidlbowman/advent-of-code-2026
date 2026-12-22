@@ -1,0 +1,5 @@
+Package {
+    name: "aoc2026"
+    version: "0.1.0"
+    ffi: Ffi {}
+}

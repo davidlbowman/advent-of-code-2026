@@ -1,10 +1,24 @@
 #!/usr/bin/env bash
-# usage: ./run <day> [part] [input-file]
+# usage: ./run [blood] <day> [part] [input-file]
 set -euo pipefail
 cd "$(dirname "$0")"
+lang=asm
+if [ "${1:-}" = blood ]; then lang=blood; shift; fi
 day=$(printf '%02d' "$((10#$1))"); part=${2:-1}
-bin=build/day${day}_part${part}
+input=$(realpath -m "${3:-inputs/day$day.txt}")
+bin=$PWD/build/day${day}_part${part}
 mkdir -p build
-as --64 -o "$bin.o" "day$day/part$part.s"
-ld -o "$bin" "$bin.o"
-exec "$bin" "${3:-inputs/day$day.txt}"
+if [ "$lang" = asm ]; then
+    as --64 -o "$bin.o" "day$day/part$part.s"
+    ld -z noseparate-code --build-id=none -s -o "$bin" "$bin.o"
+else
+    bin=${bin}_blood
+    # a static musl binary starts twice as fast as a dynamic glibc one
+    target=()
+    if [ -n "${BLOOD_MUSL_SYSROOT:-}" ] || [ -e /usr/lib/x86_64-linux-musl/libc.a ]; then
+        target=(--target x86_64-linux-musl)
+    fi
+    (cd blood && PATH=$PATH:$HOME/.blood/bin blood build "day$day.part$part.main" \
+        --opt 3 "${target[@]}" --db ../build/blood-db -o "$bin" >&2)
+fi
+exec "$bin" "$input"
