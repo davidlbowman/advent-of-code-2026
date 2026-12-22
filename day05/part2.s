@@ -1,326 +1,263 @@
-# Advent of Code 2026 - Day 5, Part 2
-# x86-64 Linux, raw syscalls, no libc.
-# Breadth-first search over displayed values from 0 with any number of presses;
-# a press that would push the value past four digits does nothing. Sum every
-# distinct value seen.
+# Advent of Code 2026 - Day 5, Part 2: every value reachable on a 4-digit screen.
+# Breadth-first over 0..9999 with a byte per value (a queue rather than a stack: the
+# next value never waits for the one just found). Buttons are compiled to cheap forms:
+#   linear   v * a + b, skipped as soon as v is over the largest limit of any of them
+#   divide   multiply by a reciprocal
+#   digits   two table lookups, on v / 100 and v % 100 (replace) or v / 64 and v % 64
+#            (octal). Replacements by several digits keep the digit-by-digit code.
+# A new value is queued without branching on whether it was new.
+.include "day05/buttons.inc"
 
-.intel_syntax noprefix
-.globl _start
+.equ LIMIT, 9999
 
-.equ SYS_READ,  0
-.equ SYS_WRITE, 1
-.equ SYS_OPEN,  2
-.equ SYS_CLOSE, 3
-.equ SYS_EXIT,  60
+.bss
+.balign 64
+linear: .skip (MAXBTN + 1) * 16      # a, b, limit (dwords)
+divs:   .skip (MAXBTN + 1) * 8       # reciprocal
+repls:  .skip (MAXBTN + 1) * 8       # table address
+slow:   .skip (MAXBTN + 1) * 8       # button address
+octal:  .skip 64 * 4                 # words: low half, high half
+tables: .skip MAXBTN * 600           # words: high pair, low pair, value < 100
+.balign 4096
+seen:   .skip LIMIT + 1
+.balign 64
+queue:  .skip (LIMIT + 1) * 2 + 64
 
-.equ BUFSZ,    1 << 16       # max input size
-.equ MAXBTN,   64
-.equ MAXVALS,  1 << 20
-.equ MAXDISP,  9999          # largest value the screen can show
-
-# button kinds
-.equ B_APPEND, 0             # a = number, b = 10^digits(a)
-.equ B_MUL,    1             # a = factor
-.equ B_DIV,    2             # a = divisor
-.equ B_REPL,   3             # a = digit to replace, b = replacement, c = 10^digits(b)
-.equ B_OCT,    4
-.equ B_BKSP,   5
-
-.section .bss
-.lcomm buf,     BUFSZ
-.lcomm buttons, MAXBTN * 32  # kind, a, b, c (qwords)
-.lcomm vals,    MAXVALS * 8  # BFS queue
-.lcomm seen,    MAXDISP + 1  # 1 if value already queued
-.lcomm outbuf,  32
-
-.section .rodata
-msg_usage: .ascii "usage: part2 <input-file>\n"
-.equ msg_usage_len, . - msg_usage
-msg_open:  .ascii "error: cannot open input\n"
-.equ msg_open_len, . - msg_open
-msg_parse: .ascii "error: unrecognised button\n"
-.equ msg_parse_len, . - msg_parse
-
-.section .text
-_start:
-    cmp qword ptr [rsp], 2           # argc
-    jb  usage
-    mov rdi, [rsp + 16]              # argv[1]
-
-    # fd = open(path, O_RDONLY)
-    mov eax, SYS_OPEN
-    xor esi, esi
-    xor edx, edx
-    syscall
-    test rax, rax
-    js  open_failed
-    mov rbx, rax                     # rbx = fd
-
-    # read whole file into buf; rbp = bytes read
-    xor ebp, ebp
-read_loop:
-    mov rdx, BUFSZ
-    sub rdx, rbp
-    jz  read_done
-    mov eax, SYS_READ
-    mov rdi, rbx
-    lea rsi, [rip + buf]
-    add rsi, rbp
-    syscall
-    test rax, rax
-    jle read_done
-    add rbp, rax
-    jmp read_loop
-read_done:
-    mov eax, SYS_CLOSE
-    mov rdi, rbx
-    syscall
-
-    # ---- parse buttons ----
-    lea rsi, [rip + buf]
-    lea r8,  [rsi + rbp]             # end of data
-    lea rdi, [rip + buttons]         # rdi = next button slot
-    xor r12d, r12d                   # r12 = button count
-parse:
-    cmp rsi, r8
-    jae parse_done
-    mov al, [rsi]
-    inc rsi
-    cmp al, '['
-    jne parse
-    cmp r12, MAXBTN
-    jae parse_error
-    mov al, [rsi]
-    cmp al, 'o'
-    je  p_oct
-    cmp al, 'b'
-    je  p_bksp
-    cmp al, '*'
-    je  p_mul
-    cmp al, '/'
-    je  p_div
-    call read_num                    # rax = A, rdx = 10^digits
-    test rcx, rcx
-    jz  parse_error
-    cmp byte ptr [rsi], '-'
-    je  p_repl
-    mov qword ptr [rdi], B_APPEND
-    mov [rdi + 8], rax
-    mov [rdi + 16], rdx
-    jmp p_next
-p_repl:
-    cmp rdx, 10                      # only single-digit A is supported
-    jne parse_error
-    mov [rdi + 8], rax
-    add rsi, 2                       # skip "->"
-    call read_num
-    test rcx, rcx
-    jz  parse_error
-    mov qword ptr [rdi], B_REPL
-    mov [rdi + 16], rax
-    mov [rdi + 24], rdx
-    jmp p_next
-p_oct:
-    mov qword ptr [rdi], B_OCT
-    jmp p_next
-p_bksp:
-    mov qword ptr [rdi], B_BKSP
-    jmp p_next
-p_mul:
-    inc rsi
-    call read_num
-    test rcx, rcx
-    jz  parse_error
-    mov qword ptr [rdi], B_MUL
-    mov [rdi + 8], rax
-    jmp p_next
-p_div:
-    inc rsi
-    call read_num
-    test rcx, rcx
-    jz  parse_error
-    test rax, rax
-    jz  parse_error                  # division by zero
-    mov qword ptr [rdi], B_DIV
-    mov [rdi + 8], rax
-p_next:
-    add rdi, 32
-    inc r12
-    # skip to the closing bracket
-1:  cmp rsi, r8
-    jae parse_done
-    mov al, [rsi]
-    inc rsi
-    cmp al, ']'
-    jne 1b
-    jmp parse
-parse_done:
-
-    # ---- BFS ----
-    lea r13, [rip + vals]
-    lea r15, [rip + seen]
-    mov qword ptr [r13], 0           # start at 0
-    mov byte ptr [r15], 1
-    mov r14d, 1                      # r14 = number of values queued
-    xor r9d, r9d                     # r9  = queue head
-expand:
-    cmp r9, r14
-    jae bfs_done
+BEGIN
+    call parse_buttons
     lea r10, [rip + buttons]
-    mov r11, r12                     # buttons left
-press:
-    test r11, r11
-    jz  next_val
-    mov rax, [r13 + r9 * 8]
-    call apply                       # rax = new value
-    cmp rax, MAXDISP
-    ja  next_btn                     # too many digits: button does nothing
-    cmp byte ptr [r15 + rax], 0
-    jne next_btn
-    mov byte ptr [r15 + rax], 1
-    mov [r13 + r14 * 8], rax
-    inc r14
-next_btn:
-    add r10, 32
-    dec r11
-    jmp press
-next_val:
-    inc r9
-    jmp expand
-bfs_done:
-    xor r15d, r15d                   # sum
-    xor ecx, ecx
-3:  cmp rcx, r14
-    jae print
-    add r15, [r13 + rcx * 8]
-    inc rcx
-    jmp 3b
-
-print:
-    # ---- print r15 in decimal ----
-    mov rax, r15
-    lea rsi, [rip + outbuf + 31]
-    mov byte ptr [rsi], 10           # '\n'
-    mov ecx, 10
-3:  xor edx, edx
-    div rcx
-    add dl, '0'
-    dec rsi
-    mov [rsi], dl
-    test rax, rax
-    jnz 3b
-    lea rdx, [rip + outbuf + 32]
-    sub rdx, rsi                     # length
-    mov eax, SYS_WRITE
-    mov edi, 1
-    syscall
-
-    xor edi, edi
-    jmp exit
-
-# read_num: parse decimal digits at rsi (advancing it).
-# Out: rax = value, rdx = 10^digits, rcx = digit count. Clobbers r10.
-read_num:
-    xor eax, eax
-    mov edx, 1
-    xor ecx, ecx
-1:  movzx r10d, byte ptr [rsi]
-    sub r10d, '0'
-    cmp r10d, 9
-    ja  2f
-    imul rax, rax, 10
-    add rax, r10
-    imul rdx, rdx, 10
-    inc rcx
-    inc rsi
-    jmp 1b
-2:  ret
-
-# apply: rax = value, r10 = button. Out: rax = new value.
-# Clobbers rcx, rdx, rsi, rdi, r8.
-apply:
-    mov rcx, [r10]
-    cmp rcx, B_APPEND
-    je  a_append
-    cmp rcx, B_MUL
-    je  a_mul
-    cmp rcx, B_DIV
-    je  a_div
-    cmp rcx, B_REPL
-    je  a_repl
-    cmp rcx, B_OCT
-    je  a_oct
-    # B_BKSP
-    xor edx, edx
-    mov ecx, 10
-    div rcx
-    ret
-a_append:
-    test rax, rax
+    lea r11, [rip + linear]
+    lea r12, [rip + divs]
+    lea r13, [rip + repls]
+    lea r14, [rip + slow]
+    lea r15, [rip + tables]
+    xor ebp, ebp                     # largest limit + 1
+    xor ebx, ebx                     # octal button present?
+compile:
+    mov ecx, [r10]
+    cmp ecx, B_DIV
+    je  c_div
+    cmp ecx, B_REPL
+    je  c_repl
+    cmp ecx, B_OCT
+    je  c_oct
+    cmp ecx, B_END
+    je  compiled
+    mov rcx, [r10 + 16]              # linear: usable while v * a + b <= LIMIT
+    mov eax, LIMIT
+    sub rax, rcx
+    jl  c_next                       # never
+    mov rsi, [r10 + 8]
+    mov edi, LIMIT
+    test rsi, rsi
     jz  1f
-    imul rax, [r10 + 16]
-    add rax, [r10 + 8]
-    ret
-1:  mov rax, [r10 + 8]
-    ret
-a_mul:
-    imul rax, [r10 + 8]
-    ret
-a_div:
     xor edx, edx
-    div qword ptr [r10 + 8]
-    ret
-a_repl:
-    # walk digits from the right; rsi = result, rdi = place value
+    div rsi
+    mov edi, eax
+    mov eax, LIMIT
+    cmp edi, eax
+    cmova edi, eax
+1:  mov [r11], esi
+    mov [r11 + 4], ecx
+    inc edi                          # stored as limit + 1; 0 ends the list
+    mov [r11 + 8], edi
+    add r11, 16
+    cmp ebp, edi
+    cmovb ebp, edi
+    jmp c_next
+c_div:
+    mov rcx, [r10 + 8]
+    mov eax, 1                       # divisor over LIMIT: always 0
+    cmp rcx, LIMIT
+    ja  2f
+    mov rax, 1 << 32
+    add rax, rcx
+    dec rax
+    xor edx, edx
+    div rcx                          # ceil(2^32 / a), exact for v <= 9999
+2:  mov [r12], rax
+    add r12, 8
+    jmp c_next
+c_oct:
+    mov ebx, 1
+    lea rdi, [rip + octal]
     xor esi, esi
-    mov edi, 1
-    mov r8d, 10
-1:  xor edx, edx
-    div r8                           # rax = rest, rdx = digit
-    cmp rdx, [r10 + 8]
-    jne 2f
-    mov rdx, [r10 + 16]
-    imul rdx, rdi
-    add rsi, rdx
-    imul rdi, [r10 + 24]
-    jmp 3f
-2:  imul rdx, rdi
-    add rsi, rdx
-    imul rdi, rdi, 10
-3:  test rax, rax
-    jnz 1b
-    mov rax, rsi
-    ret
-a_oct:
-    xor esi, esi
-    mov edi, 1
-1:  mov rdx, rax
+3:  mov eax, esi
+    shr eax, 3
+    imul eax, eax, 10
+    mov edx, esi
     and edx, 7
-    shr rax, 3
-    imul rdx, rdi
-    add rsi, rdx
-    imul rdi, rdi, 10
-    test rax, rax
-    jnz 1b
-    mov rax, rsi
-    ret
+    add eax, edx
+    mov [rdi + rsi * 4], ax
+    imul eax, eax, 100
+    mov [rdi + rsi * 4 + 2], ax
+    inc esi
+    cmp esi, 64
+    jb  3b
+    jmp c_next
+c_repl:
+    cmp qword ptr [r10 + 24], 10
+    je  4f
+    mov [r14], r10
+    add r14, 8
+    jmp c_next
+4:  mov [r13], r15
+    add r13, 8
+    xor esi, esi                     # digit pair 0..99
+    mov r8d, [r10 + 8]
+    mov r9d, [r10 + 16]
+5:  imul eax, esi, 103
+    shr eax, 10                      # tens
+    lea edx, [rax + rax * 4]
+    add edx, edx
+    mov ecx, esi
+    sub ecx, edx                     # units
+    cmp ecx, r8d
+    cmove ecx, r9d
+    mov edx, eax
+    cmp edx, r8d
+    cmove edx, r9d
+    imul edx, edx, 10
+    lea edi, [rdx + rcx]             # both digits replaced
+    test eax, eax
+    cmovz edx, eax
+    add edx, ecx                     # as a number: no leading zero
+    mov [r15 + rsi * 2 + 200], di    # low pair
+    mov [r15 + rsi * 2 + 400], dx    # whole value below 100
+    imul edx, edx, 100
+    mov [r15 + rsi * 2], dx          # high pair
+    inc esi
+    cmp esi, 100
+    jb  5b
+    add r15, 600
+c_next:
+    add r10, BTN
+    jmp compile
 
-usage:
-    lea rsi, [rip + msg_usage]
-    mov edx, msg_usage_len
-    jmp die
-open_failed:
-    lea rsi, [rip + msg_open]
-    mov edx, msg_open_len
-    jmp die
-parse_error:
-    lea rsi, [rip + msg_parse]
-    mov edx, msg_parse_len
-die:
-    mov eax, SYS_WRITE
-    mov edi, 2
-    syscall
-    mov edi, 1
-exit:
-    mov eax, SYS_EXIT
-    syscall
+compiled:
+    # r9 = queue head, r8 = tail, rsi = v, r11 = sum
+    mov eax, offset divs
+    sub r12, rax
+    shr r12d, 3                      # number of divisions
+    mov eax, offset repls
+    sub r13, rax
+    shr r13d, 3                      # number of table replacements
+    neg ebx
+    and ebx, 4096                    # octal applies below this (5 digits never fit)
+    mov r9d, offset queue
+    lea r8, [r9 + 2]                 # starts with the value 0
+    mov byte ptr [seen], 1
+    xor r11d, r11d
+
+.macro VISIT                         # eax = value
+    movzx edx, byte ptr [seen + rax]
+    mov [r8], ax
+    mov byte ptr [seen + rax], 1
+    xor edx, 1
+    lea r8, [r8 + rdx * 2]
+.endm
+
+.balign 32
+pop:
+    cmp r9, r8
+    je  done
+    movzx esi, word ptr [r9]
+    add r9, 2
+    add r11, rsi
+    cmp esi, ebp
+    jb  do_linear
+linear_done:
+    xor ecx, ecx
+6:  cmp ecx, r12d
+    jae 7f
+    mov rax, [divs + rcx * 8]
+    imul rax, rsi
+    shr rax, 32
+    VISIT
+    inc ecx
+    jmp 6b
+7:  test r13d, r13d
+    jz  repl_done
+    xor ecx, ecx
+    cmp esi, 100
+    jb  small_repl
+    imul edi, esi, 5243
+    shr edi, 19                      # v / 100
+    imul eax, edi, 100
+    mov r10d, esi
+    sub r10d, eax                    # v % 100
+8:  mov rdx, [repls + rcx * 8]
+    movzx eax, word ptr [rdx + rdi * 2]
+    movzx edx, word ptr [rdx + r10 * 2 + 200]
+    add eax, edx
+    VISIT
+    inc ecx
+    cmp ecx, r13d
+    jb  8b
+repl_done:
+    xor eax, eax                     # too large: redo 0, which is always seen
+    cmp esi, ebx
+    cmovb eax, esi
+    mov edx, eax
+    shr eax, 6
+    and edx, 63
+    movzx eax, word ptr [octal + rax * 4 + 2]
+    movzx edx, word ptr [octal + rdx * 4]
+    add eax, edx
+    VISIT
+    cmp qword ptr [slow], 0
+    je  pop
+    jmp do_slow
+done:
+    mov rax, r11
+    jmp print_u64
+
+small_repl:
+    mov rdx, [repls + rcx * 8]
+    movzx eax, word ptr [rdx + rsi * 2 + 400]
+    VISIT
+    inc ecx
+    cmp ecx, r13d
+    jb  small_repl
+    jmp repl_done
+
+do_linear:
+    mov ecx, offset linear
+9:  mov edx, [rcx + 8]
+    test edx, edx
+    jz  linear_done
+    xor eax, eax                     # over this one's limit: press it on 0 instead
+    cmp esi, edx
+    cmovb eax, esi
+    imul eax, [rcx]
+    add eax, [rcx + 4]
+    VISIT
+    add rcx, 16
+    jmp 9b
+
+do_slow:                             # replacements by more than one digit
+    push rbx
+    push r12
+    push r13
+    lea r12, [rip + slow]
+    mov r13, r11
+    mov rbx, r8
+11: mov r10, [r12]
+    test r10, r10
+    jz  12f
+    mov eax, esi
+    mov ecx, B_REPL
+    call digits
+    mov r8, rbx
+    cmp rax, LIMIT
+    ja  13f
+    VISIT
+    mov rbx, r8
+13: add r12, 8
+    jmp 11b
+12: mov r11, r13
+    mov r8, rbx
+    pop r13
+    pop r12
+    pop rbx
+    jmp pop
