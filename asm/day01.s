@@ -1,3 +1,7 @@
+# Advent of Code 2026 - Day 1
+# Part 1: product of the three most frequent IDs.
+# Part 2: product of the three least frequent IDs.
+#
 # Histogram the IDs, then rank them. Runs of 3-digit lines are converted eight at
 # a time; anything else takes the scalar path. Counts are turned into a key whose
 # minimum is what the part wants (absent IDs get the largest key), so both parts

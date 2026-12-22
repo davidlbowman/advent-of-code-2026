@@ -1,24 +1,44 @@
 #!/usr/bin/env bash
-# usage: ./run [blood] <day> [part] [input-file]
+# Builds one solution and runs it. See usage below.
 set -euo pipefail
-cd "$(dirname "$0")"
+
+usage() {
+    cat >&2 <<'EOF'
+usage: ./run [blood] <day> [part] [input-file]
+
+  ./run 1            day 1, part 1 in assembly, reads inputs/day01.txt
+  ./run 1 2          day 1, part 2
+  ./run blood 1 2    the same in Blood
+EOF
+    exit 2
+}
+die() { echo "error: $*" >&2; exit 1; }
+
 lang=asm
 if [ "${1:-}" = blood ]; then lang=blood; shift; fi
-day=$(printf '%02d' "$((10#$1))"); part=${2:-1}
-input=$(realpath -m "${3:-inputs/day$day.txt}")
-bin=$PWD/build/day${day}_part${part}
+[[ "${1:-}" =~ ^[0-9]{1,2}$ && "${2:-1}" =~ ^[12]$ ]] || usage
+day=day$(printf '%02d' "$((10#$1))")
+part=${2:-1}
+input=$(realpath -m "${3:-$(dirname "$0")/inputs/$day.txt}")
+
+cd "$(dirname "$0")"
+[ -f "asm/$day.s" ] || die "there is no $day"
+[ "$day/$part" != day12/2 ] || die "day 12 has only one part"
+[ -f "$input" ] || die "no input at $input"
+
 mkdir -p build
+bin=$PWD/build/${day}_part${part}_$lang
 if [ "$lang" = asm ]; then
-    as --64 -o "$bin.o" "day$day/part$part.s"
+    as --64 -I asm --defsym "PART=$part" -o "$bin.o" "asm/$day.s"
     ld -z noseparate-code --build-id=none -s -o "$bin" "$bin.o"
 else
-    bin=${bin}_blood
+    [ -f "blood/$day.blood" ] || die "$day has no Blood version"
     # a static musl binary starts twice as fast as a dynamic glibc one
     target=()
     if [ -n "${BLOOD_MUSL_SYSROOT:-}" ] || [ -e /usr/lib/x86_64-linux-musl/libc.a ]; then
         target=(--target x86_64-linux-musl)
     fi
-    (cd blood && PATH=$PATH:$HOME/.blood/bin blood build "day$day.part$part.main" \
+    (cd blood && PATH=$PATH:$HOME/.blood/bin blood build "$day.part$part.main" \
         --opt 3 "${target[@]}" --db ../build/blood-db -o "$bin" >&2)
 fi
 exec "$bin" "$input"

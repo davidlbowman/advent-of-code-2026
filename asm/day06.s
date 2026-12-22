@@ -1,3 +1,8 @@
+# Advent of Code 2026 - Day 6
+# Part 1: the light in the middle of the square grid.
+# Part 2: where a light ends up once lights 1, 2 and 3
+# are placed.   extra arguments: [x1,y1 x2,y2 x3,y3 target]
+#
 # No search needed: rebuild the grid row by row. Each light's (up to 4) neighbours sit
 # in one qword as 16-bit ids, so their XOR is cheap, and
 #     below = XOR(neighbours of u) ^ left ^ right ^ above.

@@ -1,4 +1,117 @@
-# Advent of Code 2026 - Day 11, Part 2: how many starting values end at 2026.
+# Advent of Code 2026 - Day 11
+#
+# Instruction parsing shared by both parts. Every line is one of
+#     acc = acc + X [if acc < Y]          acc = X - acc [if acc > Y]
+.include "lib.inc"
+
+.equ MAXI, 4000                      # instructions
+
+.section .rodata
+.balign 16
+align16: .fill 16, 1, 0x80           # pshufb control: right-align \len digits
+         .byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+ascii0:  .fill 16, 1, '0'
+nine:    .fill 16, 1, 9
+tens:    .rept 8
+         .byte 10, 1
+         .endr
+hundreds: .rept 4
+         .word 100, 1
+         .endr
+tenk:    .rept 4
+         .word 10000, 1
+         .endr
+
+# signed number of up to 16 digits at rsi -> \out; rsi past it. Clobbers rcx, rdx, xmm0-1
+.macro INT64 out
+    xor edx, edx
+    cmp byte ptr [rsi], '-'
+    sete dl
+    add rsi, rdx
+    neg rdx                          # -1 if negative
+    vmovdqu xmm0, [rsi]
+    vpsubb xmm0, xmm0, [rip + ascii0]
+    vpminub xmm1, xmm0, [rip + nine]
+    vpcmpeqb xmm1, xmm1, xmm0
+    vpmovmskb ecx, xmm1
+    not ecx
+    tzcnt ecx, ecx                   # digits (16 at most)
+    add rsi, rcx
+    lea \out, [rip + align16]
+    vpshufb xmm0, xmm0, [\out + rcx]
+    vpmaddubsw xmm0, xmm0, [rip + tens]
+    vpmaddwd xmm0, xmm0, [rip + hundreds]
+    vpackusdw xmm0, xmm0, xmm0
+    vpmaddwd xmm0, xmm0, [rip + tenk]
+    vmovq \out, xmm0                 # low dword: upper 8 digits
+    mov ecx, \out\()d
+    shr \out, 32
+    imul rcx, rcx, 100000000
+    add \out, rcx
+    xor \out, rdx
+    sub \out, rdx
+.endm
+
+# One line at rsi: r12 = X, r13 = Y, r8d = 1 for "X - acc", r9b = '<', '>' or 0.
+# rsi moves to the next line.
+.macro INSTRUCTION
+    xor r8d, r8d
+    cmp byte ptr [rsi + 6], 'a'
+    setne r8b
+    lea rcx, [rsi + 12]              # "acc = acc + X"
+    add rsi, 6                       # "acc = X - acc"
+    test r8d, r8d
+    cmovz rsi, rcx
+    INT64 r12
+    lea rsi, [rsi + r8 * 2]
+    lea rsi, [rsi + r8 * 4]          # " - acc"
+    xor r9d, r9d
+    xor r13d, r13d
+    cmp byte ptr [rsi], ' '
+    jne 91f
+    movzx r9d, byte ptr [rsi + 8]    # " if acc < Y"
+    add rsi, 10
+    INT64 r13
+91: inc rsi
+.endm
+
+.if PART == 1
+# Part 1: run the program once from 2026.
+# Parsing and running are interleaved; whether a condition holds is never branched on.
+
+BEGIN
+    lea rbp, [rsi + rbp]             # end
+    mov r14d, 2026                   # acc
+.balign 32
+line:
+    cmp rsi, rbp
+    jae done
+    INSTRUCTION
+    mov rax, r14                     # (acc ^ -s) + s = acc or -acc
+    neg r8
+    xor rax, r8
+    sub rax, r8
+    add rax, r12                     # value if the condition holds
+    cmp r9d, '<'
+    je  less
+    test r9d, r9d
+    cmovz r13, r14                   # no condition: make "acc > Y" true
+    setz cl
+    movzx ecx, cl
+    sub r13, rcx
+    cmp r14, r13
+    cmovg r14, rax
+    jmp line
+less:
+    cmp r14, r13
+    cmovl r14, rax
+    jmp line
+done:
+    mov rax, r14
+    jmp print_i64
+
+.else
+# Part 2: how many starting values end at 2026.
 # Working back from 2026, the set of values that still reach it is a sorted list of
 # intervals, but it grows to 65,000 of them. Working forward, the number line is cut
 # into pieces that each move rigidly, and those also multiply. So meet in the middle:
@@ -7,7 +120,6 @@
 #
 # Under a condition such as acc < Y, the new backward set is one part entirely below Y
 # and one entirely above it, each already in order, so a step is two copies.
-.include "day11/program.inc"
 
 .equ MAXV, 1 << 16                   # intervals per list
 .equ WIDE,  1 << 60                   # stands in for infinity
@@ -349,3 +461,5 @@ meet:
     dec r13d
     jnz 23b
     jmp print_u64
+
+.endif

@@ -10,7 +10,7 @@ disable-model-invocation: true
 The rules of this repo (see README.md):
 
 - **The user does not read the puzzle and does not read the code.** Don't explain the algorithm or show assembly unless they ask. Give them the answer to submit, and that's all they need.
-- Every solution is **x86-64 Linux assembly**: GNU `as` with `.intel_syntax noprefix`, raw syscalls, no libc, linked with `ld`. Follow the style of `day01/part1.s`: the input path comes from `argv[1]`, the program reads the whole file, solves the puzzle and prints the answer with a trailing newline.
+- Every solution is **x86-64 Linux assembly**: GNU `as` with `.intel_syntax noprefix`, raw syscalls, no libc, linked with `ld`. Each day is one file, `asm/dayNN.s`, that holds both parts: `./run` builds one of them by setting `PART` to 1 or 2, and `.if PART == 1` / `.else` / `.endif` separate what differs. `.include "lib.inc"` (in `asm/`) reads the input and prints the answer. Follow the style of `asm/day01.s` (parts that share most code) or `asm/day02.s` (parts that don't).
 - Puzzle inputs are never committed (`inputs/` is gitignored). Don't put puzzle text in the repo either.
 
 Arguments: `$ARGUMENTS`
@@ -18,7 +18,7 @@ Arguments: `$ARGUMENTS`
 ## 1. Work out the day and the part
 
 - If the arguments start with a number, that's the day.
-- Otherwise, look at the `dayNN/` folders. If the highest day has a `part1.s` but no `part2.s`, the job is **part 2** of that day. If it has both, the job is **part 1** of the next day.
+- Otherwise, look at the Progress table in README.md. If the last day has a time for part 1 but not for part 2, the job is **part 2** of that day. If it has both, the job is **part 1** of the next day.
 - If the arguments contain pasted puzzle text (`--- Part Two ---` or `--- Day N: ... ---`), that settles which part it is.
 
 ## 2. Get the input (part 1 only; part 2 uses the same input)
@@ -37,7 +37,7 @@ Save the worked example from the puzzle to `inputs/dayNN.example.txt`.
 
 ## 4. Solve
 
-1. Write `dayNN/partP.s`. For part 2, start from `part1.s` when that helps.
+1. Write part 1 in `asm/dayNN.s`. Add part 2 to the same file, sharing code with part 1 where that helps, and check that part 1 still gives its accepted answer.
 2. Run it on the example: `./run <day> <part> inputs/dayNN.example.txt`. It must print the expected example answer.
 3. Run it on the real input: `./run <day> <part>`.
 4. **Cross-check** the real answer in a different way (a short Python script or shell pipeline in the scratchpad, not committed), and look out for edge cases the puzzle leaves open, such as ties. If the two answers differ, find out why before reporting.

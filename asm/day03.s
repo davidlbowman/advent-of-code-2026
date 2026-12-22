@@ -1,3 +1,7 @@
+# Advent of Code 2026 - Day 3
+# Part 1: axis-aligned squares of trees.
+# Part 2: squares of trees at any rotation.
+#
 # Let p = (r, c) be the topmost corner of a square and (dr, dc) its edge going down
 # and right, dr >= 0, dc >= 1. The other corners are
 #     q = (r + dr, c + dc)           in row       r + dr

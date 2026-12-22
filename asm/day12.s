@@ -1,4 +1,4 @@
-# Advent of Code 2026 - Day 12, Part 1: distance from the west to the east door of
+# Advent of Code 2026 - Day 12: distance from the west to the east door of
 # room T, nine levels deep.
 #
 # A deployed room is only entered through its four centre doors, so one level of a
@@ -12,6 +12,10 @@
 # The flood proves the tree property. If it fails, or the doors a template connects
 # differ from those its layout connects, the slower general solver takes over.
 .include "lib.inc"
+
+.if PART != 1
+.error "day 12 has only one part"
+.endif
 
 .equ MAXN,    32                     # side of a layout or template
 .equ MAXROOM, 64

@@ -1,3 +1,7 @@
+# Advent of Code 2026 - Day 9
+# Part 1: cells fixed by local rules alone.
+# Part 2: the same, plus "it is one single loop".
+#
 # Every edge between two cells is yes, no or unknown. The only local rule: a cell has
 # exactly two yes edges (a wall: none), so
 #     two yes -> the rest are no          two no -> the rest are yes

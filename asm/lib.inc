@@ -9,7 +9,12 @@
 #
 # Touching a fresh page costs far more than the arithmetic most days need, so
 # tables are kept small and packed together. Baseline is x86-64-v3 (AVX2, BMI2).
-# Assemble with --defsym TIMING=1 to print TSC ticks from entry to answer instead.
+# Each day is one file; --defsym PART=1 or PART=2 picks the program to build.
+# Add --defsym TIMING=1 to print TSC ticks from entry to answer instead.
+
+.ifndef PART
+.error "choose a part with --defsym PART=1 or PART=2"
+.endif
 
 .intel_syntax noprefix
 .globl _start

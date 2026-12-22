@@ -1,9 +1,20 @@
+# Advent of Code 2026 - Day 8
+# Part 1: a slice of the grown password string.
+# Part 2: the same slice, 1e14 letters further on.
+#
 # Step N appends letters 2N-1 down to N, so its block starts at L + N(N-1)/2 for a
 # seed of length L, and offset i in the block copies position 2N-2-i. Follow each
 # wanted position back to the seed; every hop takes about a square root, so even
 # 1e14 needs only a handful. N comes from a floating-point square root, corrected
 # by one where rounding pushed it over.
 .include "lib.inc"
+
+# added to the start position
+.if PART == 1
+.equ SHIFT, 0
+.else
+.equ SHIFT, 100000000000000
+.endif
 
 .section .rodata
 .balign 8
