@@ -1,0 +1,271 @@
+/// Day 5: values a calculator with odd buttons can show.
+namespace day05
+
+/// What a button does: `v * a + b`, `v / a`, digit a -> number b, or rewrite in base 8.
+@derive(Copy, Eq)
+enum Kind {
+    Linear
+    Divide
+    Replace
+    Octal
+}
+
+@derive(Copy)
+struct Button {
+    kind: Kind
+    a: u64
+    b: u64
+    /// 10^digits of b
+    scale: u64
+}
+
+struct Buttons {
+    len: u64
+    all: [Button; 32]
+}
+
+@inline(always)
+@overflow(wrap)
+fn Buttons.push(mut v: Buttons, b: Button) {
+    v.all[v.len] = b
+    v.len += 1
+}
+
+@overflow(wrap)
+fn parse(d: [u8], n: u64) -> Buttons {
+    let v: Buttons = Buttons { len: 0, all: [Button { kind: .Linear, a: 0, b: 0, scale: 1 }; 32] }
+    let at: u64 = 0
+    while at < n {
+        if d[at] != '[' {
+            at += 1
+            continue
+        }
+        at += 1
+        let c: u8 = d[at]
+        if c == '*' {
+            at += 1
+            v.push(Button { kind: .Linear, a: aoc.number(d, mut at), b: 0, scale: 1 })
+        } else if c == '/' {
+            at += 1
+            v.push(Button { kind: .Divide, a: aoc.number(d, mut at), b: 0, scale: 1 })
+        } else if c == 'b' {
+            v.push(Button { kind: .Divide, a: 10, b: 0, scale: 1 })
+        } else if c == 'o' {
+            v.push(Button { kind: .Octal, a: 0, b: 0, scale: 1 })
+        } else {
+            let x: u64 = aoc.number(d, mut at)
+            if d[at] == '-' {
+                at += 2
+                let y: u64 = aoc.number(d, mut at)
+                v.push(Button { kind: .Replace, a: x, b: y, scale: power(y) })
+            } else {
+                v.push(Button { kind: .Linear, a: power(x), b: x, scale: 1 })
+            }
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+fn power(x: u64) -> u64 {
+    let p: u64 = 10
+    while p <= x { p *= 10 }
+    p
+}
+
+@inline
+@overflow(wrap)
+fn press(b: Button, v: u64) -> u64 {
+    match b.kind {
+        .Linear => v * b.a + b.b
+        .Divide => v / b.a
+        .Replace => {
+            let out: u64 = 0
+            let place: u64 = 1
+            let x: u64 = v
+            loop {
+                let digit: u64 = x % 10
+                x = x / 10
+                if digit == b.a {
+                    out += b.b * place
+                    place *= b.scale
+                } else {
+                    out += digit * place
+                    place *= 10
+                }
+                if x == 0 { break }
+            }
+            out
+        }
+        .Octal => {
+            let out: u64 = 0
+            let place: u64 = 1
+            let x: u64 = v
+            while x != 0 {
+                out += (x & 7) * place
+                place *= 10
+                x = x >> 3
+            }
+            out
+        }
+    }
+}
+
+/// Sum of the values reachable in up to 3 presses.
+@overflow(wrap)
+pub fn part1(d: [u8], n: u64) -> u64 {
+    let buttons: Buttons = parse(d, n)
+    let seen: [u64; 512] = [0u64; 512]
+    // at most 32^3 large ones, but few are
+    let large: [u64; 512] = [0u64; 512]
+    let larges: u64 = 0
+    // 1 + 32 + 32^2
+    let values: [u64; 1060] = [0u64; 1060]
+    let count: u64 = 1
+    seen[0] = 1
+    let sum: u64 = 0
+    let from: u64 = 0
+    for level in 0..3 {
+        let to: u64 = count
+        while from < to {
+            let v: u64 = values[from]
+            from += 1
+            for b in buttons.all[0..buttons.len] {
+                let x: u64 = press(b, v)
+                if x < 32768 {
+                    let bit: u64 = 1u64 << (x & 63)
+                    if seen[(x >> 6) & 511] & bit != 0 { continue }
+                    seen[(x >> 6) & 511] |= bit
+                } else {
+                    let known: bool = false
+                    for i in 0..larges {
+                        if large[i] == x { known = true }
+                    }
+                    if known { continue }
+                    large[larges] = x
+                    larges += 1
+                }
+                sum += x
+                if level < 2 {
+                    values[count] = x
+                    count += 1
+                }
+            }
+        }
+    }
+    sum
+}
+
+const LIMIT: u64 = 9999
+
+/// Sum of the values reachable on a 4-digit screen: breadth first, a byte per value. The
+/// buttons are compiled to cheap forms, and a new value is queued without branching on
+/// whether it was new.
+@overflow(wrap)
+pub fn part2(d: [u8], n: u64) -> u64 {
+    let buttons: Buttons = parse(d, n)
+    // linear: v * a + b while v < below
+    let lin: [Button; 32] = [Button { kind: .Linear, a: 0, b: 0, scale: 0 }; 32]
+    let lins: u64 = 0
+    let most: u64 = 0
+    let div: [u64; 32] = [0u64; 32]
+    let divs: u64 = 0
+    let slow: Buttons = Buttons { len: 0, all: [Button { kind: .Linear, a: 0, b: 0, scale: 1 }; 32] }
+    // replacing a digit, or base 8, by table on the high and the low half of the value
+    let tables: [u16; 2400] = [0u16; 2400]
+    let reps: u64 = 0
+    let octal_below: u64 = 0
+    for b in buttons.all[0..buttons.len] {
+        match b.kind {
+            .Linear => {
+                if b.b <= LIMIT {
+                    let below: u64 = if b.a == 0 { LIMIT + 1 } else { (LIMIT - b.b) / b.a + 1 }
+                    lin[lins & 31] = Button { kind: .Linear, a: b.a, b: b.b, scale: below }
+                    lins += 1
+                    if below > most { most = below }
+                }
+            }
+            .Divide => {
+                div[divs & 31] = (4294967296 + b.a - 1) / b.a
+                divs += 1
+            }
+            .Octal => { octal_below = 4096 }
+            .Replace => {
+                if b.scale > 10 || reps == 8 {
+                    slow.push(b)
+                } else {
+                    // values below 100 as they are, then as the high pair, then the low pair
+                    let t: u64 = reps * 300
+                    for v in 0..100 {
+                        let x: u64 = press(b, v)
+                        tables[t + v] = x.to_u16()
+                        tables[t + 100 + v] = (x * 100).to_u16()
+                        tables[t + 200 + v] = (press(b, v / 10) * 10 + press(b, v % 10)).to_u16()
+                    }
+                    reps += 1
+                }
+            }
+        }
+    }
+    let octal: [u16; 128] = [0u16; 128]
+    let base8: Button = Button { kind: .Octal, a: 0, b: 0, scale: 1 }
+    for v in 0..64 {
+        octal[v] = press(base8, v).to_u16()
+        octal[v + 64] = (press(base8, v) * 100).to_u16()
+    }
+    let seen: [u8; 16384] = [0u8; 16384]
+    let queue: [u16; 16384] = [0u16; 16384]
+    seen[0] = 1
+    let head: u64 = 0
+    let tail: u64 = 1
+    let sum: u64 = 0
+    while head < tail {
+        let v: u64 = queue[head & 16383].to_u64()
+        head += 1
+        sum += v
+        if v < most {
+            for i in 0..lins {
+                let l: Button = lin[i & 31]
+                // over the limit of this one: press it on 0 instead
+                let x: u64 = if v < l.scale { v } else { 0 }
+                visit(x * l.a + l.b, mut seen, mut queue, mut tail)
+            }
+        }
+        for i in 0..divs { visit((v * div[i & 31]) >> 32, mut seen, mut queue, mut tail) }
+        let hi: u64 = v / 100
+        let lo: u64 = v % 100
+        let t: u64 = 0
+        for _ in 0..reps {
+            let x: u16 = if v < 100 { tables[t + v] } else { tables[t + 100 + hi] + tables[t + 200 + lo] }
+            visit(x.to_u64(), mut seen, mut queue, mut tail)
+            t += 300
+        }
+        let o: u64 = if v < octal_below { v } else { 0 }
+        visit((octal[64 + ((o >> 6) & 63)] + octal[o & 63]).to_u64(), mut seen, mut queue, mut tail)
+        for b in slow.all[0..slow.len] {
+            let x: u64 = press(b, v)
+            if x <= LIMIT { visit(x, mut seen, mut queue, mut tail) }
+        }
+    }
+    sum
+}
+
+@inline(always)
+@overflow(wrap)
+fn visit(x: u64, mut seen: [u8; 16384], mut queue: [u16; 16384], mut tail: u64) {
+    queue[tail & 16383] = x.to_u16()
+    tail += (seen[x & 16383] ^ 1).to_u64()
+    seen[x & 16383] = 1
+}
+
+namespace day05.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => out.push_u64(day05.part1(d, n)) }?
+}
+
+namespace day05.part2
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => out.push_u64(day05.part2(d, n)) }?
+}
