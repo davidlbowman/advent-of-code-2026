@@ -1,0 +1,333 @@
+/// Day 12: distance from the west to the east door of room T, nine levels deep.
+///
+/// A room is only entered through its four centre doors, so one level of a room is a graph
+/// whose cells are the rooms one level down. If the part of a template that the doors reach
+/// is a tree, the route between two doors is fixed and only its length changes from level to
+/// level: steps between cells + the lengths of its pieces. So flood each layout and each
+/// template once, list every route's pieces, and add those lists up nine times.
+///
+/// If that does not hold (a cycle, or a template that connects other doors than its layout),
+/// a slower solver that relaxes all door-to-door distances takes over.
+namespace day12
+
+const LEVELS: u64 = 9
+const DOT: u64 = 46
+const TEE: u64 = 84
+const INF: u64 = 1152921504606846976
+const HEADER: u64 = 11
+/// Two doors (first * 4 + second) to 0..5.
+const PAIR: [u64; 16] = [0, 0, 1, 2, 0, 0, 3, 4, 1, 3, 0, 5, 2, 4, 5, 0]
+const DOOR_A: [u64; 6] = [0, 0, 0, 1, 1, 2]
+const DOOR_B: [u64; 6] = [1, 2, 3, 2, 3, 3]
+
+/// Shape shared by the layouts, or by the templates, of all rooms. Doors: N, E, S, W.
+@derive(Copy)
+struct Grid {
+    /// offset from the room's first byte
+    start: u64
+    /// side + 1
+    stride: u64
+    /// the cell inside each door, and the way out through each
+    cells: [u64; 4]
+    delta: [u64; 4]
+}
+
+@overflow(wrap)
+fn measure(d: [u8], start: u64) -> Grid {
+    let n: u64 = 0
+    while d[start + n] != '\n' { n += 1 }
+    aoc.check(n > 0 && n <= 32)
+    let s: u64 = n + 1
+    let mid: u64 = n / 2
+    Grid { start, stride: s, cells: [mid, mid * s + n - 1, (n - 1) * s + mid, mid * s], delta: [0 - s, 1, s, 0 - 1u64] }
+}
+
+struct Floods {
+    count: u64
+    /// By cell: how the flood got there (cell | door entered by << 12 | depth << 16), and
+    /// which flood it was << 32.
+    visits: [u64; 1088]
+    /// flood that reached each door, or 0
+    doors: [u64; 4]
+}
+
+@inline(always)
+fn door_of(v: u64) -> u64 { (v >> 12) & 3 }
+
+@inline(always)
+fn depth_of(v: u64) -> u64 { (v >> 16) & 0xffff }
+
+/// Floods a grid from each door not reached yet. False if there is a cycle. `opens` says
+/// which doors lead anywhere, by character. Neighbours are queued without branching.
+@inline(always)
+@overflow(wrap)
+fn Floods.fill(mut f: Floods, d: [u8], base: u64, g: Grid, opens: [u8; 256]) -> bool {
+    let old: u64 = f.count
+    // the grid as open doors, with a closed row above and below
+    let map: [u8; 1152] = [0u8; 1152]
+    let cells: u64 = (g.stride - 1) * g.stride
+    let grid: [u8] = d[base..base + cells]
+    for c in 0..cells { map[c + g.stride] = opens[grid[c].to_u64()] }
+    let queue: [u32; 1280] = [0u32; 1280]
+    for door in 0..4 {
+        f.doors[door] = 0
+        let first: u64 = g.cells[door]
+        if (map[first + g.stride] >> door.to_u8()) & 1 == 0 { continue }
+        if f.visits[first] >> 32 > old {
+            f.doors[door] = f.visits[first] >> 32
+            continue
+        }
+        f.count += 1
+        f.doors[door] = f.count
+        let head: u64 = 0
+        let tail: u64 = 1
+        queue[0] = (first | (door << 12)).to_u32()
+        while head < tail {
+            let v: u32 = queue[head]
+            head += 1
+            let c: u64 = (v & 0xfff).to_u64()
+            // seeing a cell twice means a cycle
+            if f.visits[c] >> 32 > old { return false }
+            f.visits[c] = v.to_u64() | (f.count << 32)
+            // not back out the way in
+            let out: u8 = map[c + g.stride] & ~(1u8 << ((v >> 12) & 3).to_u8())
+            let next: u32 = (v & 0xffff0fff) + 0x10000
+            let n: u8 = (out & (map[c] >> 2)) & 1
+            queue[tail] = next + (2 << 12) - g.stride.to_u32()
+            tail += n.to_u64()
+            let e: u8 = ((out >> 1) & (map[c + g.stride + 1] >> 3)) & 1
+            queue[tail] = next + (3 << 12) + 1
+            tail += e.to_u64()
+            let s: u8 = ((out >> 2) & map[c + 2 * g.stride]) & 1
+            queue[tail] = next + g.stride.to_u32()
+            tail += s.to_u64()
+            let w: u8 = ((out >> 3) & (map[c + g.stride - 1] >> 1)) & 1
+            queue[tail] = next + (1 << 12) - 1
+            tail += w.to_u64()
+        }
+    }
+    true
+}
+
+/// First byte of the room after the one at `at`.
+@inline(always)
+fn next_room(d: [u8], at: u64, size: u64) -> u64 {
+    let i: u64 = at + size
+    while d[i] == '\n' { i += 1 }
+    i
+}
+
+struct Pieces {
+    len: u64
+    all: [u16; 16384]
+}
+
+@inline(always)
+@overflow(wrap)
+fn Pieces.push(mut p: Pieces, x: u64) {
+    p.all[p.len] = x.to_u16()
+    p.len += 1
+}
+
+@derive(Copy)
+struct Route {
+    pair: u32
+    /// end of its pieces
+    end: u32
+}
+
+@overflow(wrap)
+pub fn part1(d: [u8], n: u64) -> u64 {
+    let template: Grid = measure(d, HEADER)
+    let layout: Grid = measure(d, HEADER + (template.stride - 1) * template.stride + 1)
+    let size: u64 = layout.start + (layout.stride - 1) * layout.stride
+    let quick: u64 = by_routes(d, n, template, layout, size)
+    if quick != 0 { quick } else { by_relaxing(d, n, template, layout, size) }
+}
+
+/// 0 if the routes are not fixed.
+@overflow(wrap)
+fn by_routes(d: [u8], n: u64, template: Grid, layout: Grid, size: u64) -> u64 {
+    let f: Floods = Floods { count: 0, visits: [0u64; 1088], doors: [0u64; 4] }
+    // by character: which doors lead to another one, and the room's number
+    let opens: [u8; 256] = [0u8; 256]
+    let number: [u64; 256] = [0u64; 256]
+    let floor: [u8; 256] = [0u8; 256]
+    floor[DOT] = 15
+    let lengths: [u64; 512] = [0u64; 512]
+    let rooms: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        aoc.check(at + size <= n + 1 && rooms < 64)
+        let base: u64 = at + layout.start
+        if !f.fill(d, base, layout, floor) { return 0 }
+        let linked: u8 = 0
+        for p in 0..6 {
+            let a: u64 = DOOR_A[p]
+            let b: u64 = DOOR_B[p]
+            if f.doors[a] == 0 || f.doors[a] != f.doors[b] { continue }
+            linked = linked | (1u8 << a.to_u8()) | (1u8 << b.to_u8())
+            lengths[(rooms * 8 + p) & 511] = tree_distance(f, layout, layout.cells[a], layout.cells[b])
+        }
+        // two separate pairs: a cell may be used twice
+        if linked == 15 && (f.doors[0] != f.doors[1] || f.doors[0] != f.doors[2]) { return 0 }
+        let name: u64 = d[at + 6].to_u64()
+        opens[name] = linked
+        number[name] = rooms
+        rooms += 1
+        at = next_room(d, at, size)
+    }
+
+    let pieces: Pieces = Pieces { len: 0, all: [0u16; 16384] }
+    let routes: [Route; 384] = [Route { pair: 0, end: 0 }; 384]
+    let count: u64 = 0
+    let room: u64 = 0
+    at = 0
+    while at < n {
+        let base: u64 = at + template.start
+        if !f.fill(d, base, template, opens) { return 0 }
+        for p in 0..6 {
+            let a: u64 = DOOR_A[p]
+            let b: u64 = DOOR_B[p]
+            let joined: bool = f.doors[a] != 0 && f.doors[a] == f.doors[b]
+            let index: u64 = room * 8 + p
+            // must connect what the layout connects
+            if joined != (lengths[index & 511] != 0) { return 0 }
+            if !joined { continue }
+            route(d, base, f, template, number, a, b, mut pieces)
+            routes[count] = Route { pair: index.to_u32(), end: pieces.len.to_u32() }
+            count += 1
+        }
+        room += 1
+        at = next_room(d, at, size)
+    }
+
+    let next: [u64; 512] = [0u64; 512]
+    for _ in 0..LEVELS {
+        let i: u64 = 0
+        for r in routes[0..count] {
+            let end: u64 = r.end.to_u64()
+            let sum: u64 = end - i - 1
+            let more: u64 = 0
+            while i + 1 < end {
+                sum += lengths[(pieces.all[i] & 511).to_u64()]
+                more += lengths[(pieces.all[i + 1] & 511).to_u64()]
+                i += 2
+            }
+            if i < end {
+                sum += lengths[(pieces.all[i] & 511).to_u64()]
+                i += 1
+            }
+            next[(r.pair & 511).to_u64()] = sum + more
+        }
+        lengths = next
+    }
+    lengths[(number[TEE] * 8 + 4) & 511]
+}
+
+/// Steps between two cells of a flooded tree.
+@inline(always)
+@overflow(wrap)
+fn tree_distance(f: Floods, g: Grid, a: u64, b: u64) -> u64 {
+    let x: u64 = a
+    let y: u64 = b
+    // the flood usually started at the first one
+    if depth_of(f.visits[x]) == 0 { return depth_of(f.visits[y]) }
+    let steps: u64 = 0
+    while x != y {
+        if depth_of(f.visits[x]) > depth_of(f.visits[y]) { std.mem.swap(mut x, mut y) }
+        y += g.delta[door_of(f.visits[y])]
+        steps += 1
+    }
+    steps
+}
+
+/// Appends the (room, door pair) pieces of the route between the cells at doors `a` and `b`.
+@inline(always)
+@overflow(wrap)
+fn route(d: [u8], base: u64, f: Floods, g: Grid, number: [u64; 256], a: u64, b: u64, mut out: Pieces) {
+    let x: u64 = g.cells[a]
+    let y: u64 = g.cells[b]
+    // doors they are left by
+    let p: u64 = a
+    let q: u64 = b
+    while x != y {
+        if depth_of(f.visits[x]) > depth_of(f.visits[y]) {
+            std.mem.swap(mut x, mut y)
+            std.mem.swap(mut p, mut q)
+        }
+        // the deeper one steps back
+        let door: u64 = door_of(f.visits[y])
+        out.push(number[d[base + y].to_u64()] * 8 + PAIR[(door * 4 + q) & 15])
+        y += g.delta[door]
+        q = door ^ 2
+    }
+    out.push(number[d[base + x].to_u64()] * 8 + PAIR[(p * 4 + q) & 15])
+}
+
+/// Door-to-door lengths per character, relaxed until nothing changes.
+@overflow(wrap)
+fn by_relaxing(d: [u8], n: u64, template: Grid, layout: Grid, size: u64) -> u64 {
+    let far: [u64; 16] = [INF; 16]
+    let lengths: Vec<[u64; 16]> = Vec.filled(256, far)
+    lengths[DOT] = [0u64; 16]
+    for level in 0..LEVELS + 1 {
+        let g: Grid = if level == 0 { layout } else { template }
+        let next: Vec<[u64; 16]> = Vec.filled(256, far)
+        let at: u64 = 0
+        while at < n {
+            next[d[at + 6].to_u64()] = relax(d, at + g.start, g, lengths)
+            at = next_room(d, at, size)
+        }
+        std.mem.swap(mut lengths, mut next)
+    }
+    let best: u64 = lengths[TEE][3 * 4 + 1]
+    aoc.check(best < INF)
+    best
+}
+
+@overflow(wrap)
+fn relax(d: [u8], base: u64, g: Grid, lengths: Vec<[u64; 16]>) -> [u64; 16] {
+    let out: [u64; 16] = [INF; 16]
+    let cells: u64 = (g.stride - 1) * g.stride
+    for source in 0..4 {
+        // distance to standing at each door of each cell; one spare row above and below
+        let dist: Vec<[u64; 4]> = Vec.filled(cells + 2 * g.stride, [INF; 4])
+        dist[g.stride + g.cells[source]][source] = 0
+        let changed: bool = true
+        while changed {
+            changed = false
+            for c in 0..cells {
+                let kind: u64 = d[base + c].to_u64()
+                if d[base + c] == '\n' { continue }
+                let inner: [u64; 16] = lengths[kind]
+                let here: [u64; 4] = dist[g.stride + c]
+                for k in 0..4 {
+                    let from: u64 = dist[g.stride + c + g.delta[k]][k ^ 2] + 1
+                    if from < here[k] { here[k] = from }
+                }
+                let best: [u64; 4] = here
+                for a in 0..4 {
+                    for b in 0..4 {
+                        let x: u64 = here[a] + inner[a * 4 + b]
+                        if x < best[b] { best[b] = x }
+                    }
+                }
+                for k in 0..4 {
+                    if best[k] < dist[g.stride + c][k] {
+                        dist[g.stride + c][k] = best[k]
+                        changed = true
+                    }
+                }
+            }
+        }
+        for k in 0..4 { out[source * 4 + k] = dist[g.stride + g.cells[k]][k] }
+    }
+    out
+}
+
+namespace day12.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => out.push_u64(day12.part1(d, n)) }?
+}
