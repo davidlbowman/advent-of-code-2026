@@ -10,7 +10,7 @@ This repo is an experiment in solving Advent of Code entirely with AI:
 
 The human doesn't know assembly and isn't going to learn it. If the answer is accepted, the code is done.
 
-At least, that was the plan. After day 12 the human asked for more: make every day as fast as humanly possible, write it all again in a brand-new language called Blood, and say which is faster. [Assembly won](#results-assembly-against-blood):
+At least, that was the plan. After day 12 the human asked for more: make every day as fast as humanly possible, write it all again in a brand-new language called [Blood](https://github.com/anomalyco/blood), and say which is faster. [Assembly won](docs/benchmarks.md):
 
 ![Two sliding balls per day, one for assembly and one for Blood. The assembly ball is faster every day.](docs/race.svg)
 
@@ -63,23 +63,3 @@ All 12 days are solved, with no wrong answers. These are the times to the first 
 | 12  | ⭐ 3m 20s | ⭐ 16s | 3m 36s | 0             |
 
 **How time is measured:** from the moment the puzzle is pasted into the AI to the moment it replies with the answer. The times come from the timestamps in the Claude Code session log, not a stopwatch. The time spent submitting the answer on the website isn't counted. A wrong answer is a number the website rejected, and the clock keeps running until the AI produces the accepted one.
-
-## The daily workflow
-
-The whole process is one command, the [`/aoc`](.claude/skills/aoc/SKILL.md) skill for Claude Code:
-
-1. Download the day's input.
-2. Type `/aoc`. The AI picks the day, gets the puzzle, writes the assembly, tests it and prints the answer.
-3. Submit the answer and say whether it was right. The AI records the time and commits.
-4. For part 2, paste the Part Two text with `/aoc`, since the site shows it only to logged-in users.
-
-## Results: assembly against Blood
-
-**Assembly is faster**, in all 23 programs. Both languages use the same algorithms.
-
-| | All 23 programs |
-|---|---:|
-| **Assembly** | **4.65 ms** |
-| [Blood](https://github.com/anomalyco/blood) 0.0.19 | 7.42 ms (1.6× as long) |
-
-The time of every program is in [docs/benchmarks.md](docs/benchmarks.md).
