@@ -1,601 +1,533 @@
-# Advent of Code 2026 - Day 12, Part 1
-# x86-64 Linux, raw syscalls, no libc.
-# Every room's doors sit at the centre of each wall, so a recursively deployed
-# room behaves like a "super room" whose own centre doors are its only useful
-# entrances. Level 0: BFS inside each mundane room gives a 4x4 door-to-door
-# distance matrix. Level k: Dijkstra over the recursive template, using the
-# level k-1 matrices of its cells, gives the level-k matrix. Room T after
-# eight expansions plus the mundane deployment is level 9; the answer is its
-# west-door to east-door distance.
+# Advent of Code 2026 - Day 12, Part 1: distance from the west to the east door of
+# room T, nine levels deep.
+#
+# A deployed room is only entered through its four centre doors, so one level of a
+# room is a template graph whose cells are the rooms one level down. If the part of a
+# template that the doors reach is a tree, the route between two doors is fixed, the
+# same at every level; only its length changes:
+#     length(route) = steps between cells + sum of the lengths of its pieces
+# So: flood each layout and each template once, write every route down as a list of
+# (room, door pair) indices, and add those lists up nine times.
+#
+# The flood proves the tree property. If it fails, or the doors a template connects
+# differ from those its layout connects, the slower general solver takes over.
+.include "lib.inc"
 
-.intel_syntax noprefix
-.globl _start
+.equ MAXN,    32                     # side of a layout or template
+.equ MAXROOM, 64
+.equ MAXPIECE, 1 << 17
+.equ LEVELS,  9
+.equ INF,     1 << 60
+.equ HEADER,  11                     # length of 'Room "X":' and the blank line
 
-.equ SYS_READ,  0
-.equ SYS_WRITE, 1
-.equ SYS_OPEN,  2
-.equ SYS_CLOSE, 3
-.equ SYS_EXIT,  60
+# Shared by layouts and templates; one block of addresses each
+.equ STRIDE,  0                      # line length including the newline
+.equ START,   4                      # offset from the room's first byte
+.equ CELLS,   8                      # cells of doors N, E, S, W (dwords)
+.equ BACK,    24                     # cell delta out through each door (dwords)
+.equ DOORS,   64                     # per character: which doors lead anywhere
 
-.equ BUFSZ,   1 << 20            # max input size
-.equ MAXN,    32                 # max room side
-.equ LEVELS,  9                  # 8 recursive expansions + mundane deployment
-.equ HEAPMAX, 1 << 16            # heap entries (16 bytes each)
-.equ INF,     1 << 62
-
-.section .bss
-.lcomm buf,    BUFSZ
-.lcomm recptr, 256 * 8           # recursive template of each room, by name
-.lcomm munptr, 256 * 8           # mundane layout of each room, by name
-.lcomm names,  256               # room names in input order
-.lcomm nnames, 8
-.lcomm nr,     8                 # recursive template side
-.lcomm nm,     8                 # mundane layout side
-.lcomm tport,  4 * 8             # template door node ids (N E S W)
-.lcomm mport,  4 * 8             # mundane door cell ids (N E S W)
-.lcomm matA,   256 * 16 * 8      # [name][from][to] door distances
-.lcomm matB,   256 * 16 * 8
-.lcomm dist,   MAXN * MAXN * 4 * 8
-.lcomm bfsq,   MAXN * MAXN * 8
-.lcomm heap,   HEAPMAX * 16
-.lcomm hsize,  8
-.lcomm outbuf, 32
+.bss
+.balign 4096
+layouts: .skip DOORS + 256
+templates: .skip DOORS + 256
+number:  .skip 256                   # per character: room number
+floods:  .skip 16                    # flood number that reached each door, or 0
+roomsize: .skip 8
+info:    .skip (MAXN + 1) * (MAXN + 1) * 8  # per cell: entry, flood number
+lenA:    .skip MAXROOM * 64          # per room and door pair: length at this level
+lenB:    .skip MAXROOM * 64          # ... at the next one
+routes:  .skip (MAXROOM * 6 + 1) * 8 # index into the above, end of its pieces
+queue:   .skip MAXN * MAXN * 4 + 64  # entries: cell, door entered by << 12, depth << 16
+pieces:  .skip MAXPIECE * 2          # indices into lenA / lenB
+.balign 4096
+dist:    .skip (MAXN + 3) * (MAXN + 1) * 32
+matrix0: .skip 256 * 128             # general solver: 4x4 lengths per character
+matrixA: .skip 256 * 128
+matrixB: .skip 256 * 128
 
 .section .rodata
-msg_usage: .ascii "usage: part1 <input-file>\n"
-.equ msg_usage_len, . - msg_usage
-msg_open:  .ascii "error: cannot open input\n"
-.equ msg_open_len, . - msg_open
-msg_bad:   .ascii "error: bad input\n"
-.equ msg_bad_len, . - msg_bad
+pair:    .byte 0, 0, 1, 2            # two doors -> 0..5
+         .byte 0, 0, 3, 4
+         .byte 1, 3, 0, 5
+         .byte 2, 4, 5, 0
 
-.section .text
-_start:
-    cmp qword ptr [rsp], 2           # argc
-    jb  usage
-    mov rdi, [rsp + 16]              # argv[1]
+.macro PUSH_IF door, delta           # queue the neighbour if both sides open
+    movzx eax, byte ptr [r9 + \delta]
+    movzx eax, byte ptr [r11 + DOORS + rax]
+  .if \door < 2
+    shr eax, 2
+  .else
+    shl eax, 2
+  .endif
+    and eax, edx
+    shr eax, \door
+    and eax, 1
+    lea ecx, [r8 + (((\door ^ 2) << 12) + 0x10000) + \delta]
+    mov [rdi], ecx
+    lea rdi, [rdi + rax * 4]
+.endm
 
-    mov eax, SYS_OPEN
-    xor esi, esi
-    xor edx, edx
-    syscall
-    test rax, rax
-    js  open_failed
-    mov rbx, rax
+# \e = entry -> entry of the cell it was reached from; \x = door used to leave that
+.macro PARENT e, x
+    mov ecx, \e
+    shr ecx, 12
+    and ecx, 3
+    mov \x, ecx
+    xor \x, 2
+    and \e, 0xfff
+    add \e, [r11 + BACK + rcx * 4]
+    mov \e, [info + \e * 8]
+.endm
 
-    xor ebp, ebp
-read_loop:
-    mov rdx, BUFSZ
-    sub rdx, rbp
-    jz  read_done
-    mov eax, SYS_READ
-    mov rdi, rbx
-    lea rsi, [rip + buf]
-    add rsi, rbp
-    syscall
-    test rax, rax
-    jle read_done
-    add rbp, rax
-    jmp read_loop
-read_done:
-    mov eax, SYS_CLOSE
-    mov rdi, rbx
-    syscall
+BEGIN
+    mov rbx, rsi                     # rbx = current room
+    lea r14, [rsi + rbp]             # r14 = end
+    mov [input_length], rbp
+    mov r11d, offset templates
+    mov eax, HEADER
+    call measure
+    mov r11d, offset layouts
+    inc eax
+    call measure
+    mov [roomsize], eax
+    mov byte ptr [layouts + DOORS + '.'], 15
 
-    # ---- parse: Room "X": / template / layout ----
-    lea rsi, [rip + buf]
-    lea r8,  [rsi + rbp]             # end of data
-    xor r9d, r9d                     # number of rooms
-parse_room:
-    cmp rsi, r8
-    jae parse_done
-    cmp byte ptr [rsi], '"'
-    je  got_quote
-    inc rsi
-    jmp parse_room
-got_quote:
-    movzx ebx, byte ptr [rsi + 1]    # room name
-    lea rax, [rip + names]
-    mov [rax + r9], bl
-    inc r9
-    add rsi, 2
-1:  cmp rsi, r8                      # skip to end of the header line
-    jae bad_input
-    lodsb
-    cmp al, 10
-    jne 1b
-    call skip_blank
-    lea rax, [rip + recptr]
-    mov [rax + rbx * 8], rsi
-    call line_len
-    mov [rip + nr], rcx
-    inc rcx
-    imul rcx, [rip + nr]
-    add rsi, rcx                     # skip the template
-    call skip_blank
-    lea rax, [rip + munptr]
-    mov [rax + rbx * 8], rsi
-    call line_len
-    mov [rip + nm], rcx
-    inc rcx
-    imul rcx, [rip + nm]
-    add rsi, rcx                     # skip the layout
-    jmp parse_room
-parse_done:
-    mov [rip + nnames], r9
-    test r9, r9
-    jz  bad_input
-    mov rax, [rip + nr]
-    test rax, rax
-    jz  bad_input
-    cmp rax, MAXN
+    # ---- layouts: which doors are connected, and lengths at level 0 ----
+    xor r13d, r13d                   # room number
+    xor r10d, r10d                   # flood number
+layout:
+    cmp dword ptr [rbx], 0x6d6f6f52  # "Room"
+    jne bad_input
+    mov eax, [roomsize]
+    lea rcx, [rbx + rax - 1]         # the last newline is optional
+    cmp rcx, r14
     ja  bad_input
-    mov rax, [rip + nm]
-    test rax, rax
-    jz  bad_input
-    cmp rax, MAXN
-    ja  bad_input
+    cmp r13d, MAXROOM
+    jae too_big
+    mov r11d, offset layouts
+    call connect
+    mov r15d, r13d
+    shl r15d, 6
+    add r15d, offset lenA
+    xor ebp, ebp                     # doors connected to another
+.irp doors, 01, 02, 03, 12, 13, 23
+    .equ A, \doors / 10
+    .equ B, \doors % 10
+    mov eax, [floods + A * 4]
+    test eax, eax
+    jz  2f
+    cmp eax, [floods + B * 4]
+    jne 2f
+    or  ebp, 1 << A | 1 << B
+    mov eax, [layouts + CELLS + A * 4]
+    mov edx, [layouts + CELLS + B * 4]
+    call tree_distance
+    mov [r15], rax
+2:  add r15d, 8
+.endr
+    cmp ebp, 15                      # two separate pairs: a cell may be used twice
+    jne 3f
+    mov eax, [floods]
+    cmp eax, [floods + 4]
+    jne general
+    cmp eax, [floods + 8]
+    jne general
+3:  movzx eax, byte ptr [rbx + 6]    # name
+    mov [templates + DOORS + rax], bpl
+    mov [number + rax], r13b
+    vpxor xmm0, xmm0, xmm0           # later, nothing may seem to lead up into the header
+    vmovq [rbx], xmm0
+    mov byte ptr [rbx + 8], 0
+    mov [rbx + 9], al                # (keep the name where a newline was)
+    inc r13d
+    call next_room
+    jb  layout
 
-    # ---- door positions: mundane cells and template nodes ----
-    mov rcx, [rip + nm]
-    mov rdx, rcx
-    shr rdx, 1                       # h
-    lea rdi, [rip + mport]
-    mov [rdi], rdx                   # N: (0, h)
-    mov rax, rdx
-    imul rax, rcx
-    mov [rdi + 24], rax              # W: (h, 0)
-    lea rax, [rax + rcx - 1]
-    mov [rdi + 8], rax               # E: (h, n-1)
-    lea rax, [rcx - 1]
-    imul rax, rcx
-    add rax, rdx
-    mov [rdi + 16], rax              # S: (n-1, h)
-
-    mov rcx, [rip + nr]
-    mov rdx, rcx
-    shr rdx, 1
-    lea rdi, [rip + tport]
-    lea rax, [rdx * 4]
-    mov [rdi], rax                   # N: cell (0, h), door 0
-    mov rax, rdx
-    imul rax, rcx
-    lea r10, [rax * 4 + 3]
-    mov [rdi + 24], r10              # W: cell (h, 0), door 3
-    lea rax, [rax + rcx - 1]
-    lea r10, [rax * 4 + 1]
-    mov [rdi + 8], r10               # E: cell (h, n-1), door 1
-    lea rax, [rcx - 1]
-    imul rax, rcx
-    add rax, rdx
-    lea r10, [rax * 4 + 2]
-    mov [rdi + 16], r10              # S: cell (n-1, h), door 2
-
-    # ---- level 0: BFS inside each mundane layout ----
-    xor r13d, r13d                   # room index
-lvl0_room:
-    cmp r13, [rip + nnames]
-    jae lvl0_done
-    lea rax, [rip + names]
-    movzx ebx, byte ptr [rax + r13]  # rbx = name
-    lea rax, [rip + munptr]
-    mov r12, [rax + rbx * 8]         # r12 = layout
-    xor r14d, r14d                   # source door
-lvl0_door:
-    cmp r14, 4
-    jae lvl0_next
-    call bfs
-    # matA[name][r14][q] = dist to door q
-    mov rax, rbx
-    shl rax, 7
-    lea rdi, [rip + matA]
-    add rdi, rax
-    mov rax, r14
-    shl rax, 5
-    add rdi, rax                     # rdi = &mat[name][r14][0]
-    xor ecx, ecx
-1:  lea rax, [rip + mport]
-    mov rax, [rax + rcx * 8]
-    lea rdx, [rip + dist]
-    mov rax, [rdx + rax * 8]
-    mov [rdi + rcx * 8], rax
-    inc rcx
-    cmp rcx, 4
-    jb  1b
-    inc r14
-    jmp lvl0_door
-lvl0_next:
-    inc r13
-    jmp lvl0_room
-lvl0_done:
-
-    # ---- levels 1..LEVELS: Dijkstra over each recursive template ----
-    lea rax, [rip + matA]
-    mov [rip + curmat], rax
-    lea rax, [rip + matB]
-    mov [rip + nxtmat], rax
-    mov qword ptr [rip + level], 0
-lvl_loop:
-    cmp qword ptr [rip + level], LEVELS
-    jae lvl_done
-    xor eax, eax
-    mov [rip + roomi], rax
-lvl_room:
-    mov rax, [rip + roomi]
-    cmp rax, [rip + nnames]
-    jae lvl_next
-    lea rdx, [rip + names]
-    movzx ebx, byte ptr [rdx + rax]
-    mov [rip + curname], rbx
-    lea rdx, [rip + recptr]
-    mov r12, [rdx + rbx * 8]         # r12 = template
-    mov r13, [rip + curmat]          # r13 = previous level matrices
-    xor eax, eax
-    mov [rip + doori], rax
-lvl_door:
-    mov rax, [rip + doori]
-    cmp rax, 4
-    jae lvl_room_next
-    lea rdx, [rip + tport]
-    mov rax, [rdx + rax * 8]
-    call dijkstra
-    mov rdi, [rip + nxtmat]
-    mov rax, [rip + curname]
-    shl rax, 7
-    add rdi, rax
-    mov rax, [rip + doori]
-    shl rax, 5
-    add rdi, rax                     # rdi = &next[name][door][0]
-    xor ecx, ecx
-1:  lea rax, [rip + tport]
-    mov rax, [rax + rcx * 8]
-    lea rdx, [rip + dist]
-    mov rax, [rdx + rax * 8]
-    mov [rdi + rcx * 8], rax
-    inc rcx
-    cmp rcx, 4
-    jb  1b
-    inc qword ptr [rip + doori]
-    jmp lvl_door
-lvl_room_next:
-    inc qword ptr [rip + roomi]
-    jmp lvl_room
-lvl_next:
-    mov rax, [rip + curmat]
-    mov rdx, [rip + nxtmat]
-    mov [rip + curmat], rdx
-    mov [rip + nxtmat], rax
-    inc qword ptr [rip + level]
-    jmp lvl_loop
-lvl_done:
-    # answer = cur['T'][W][E]
-    mov rax, [rip + curmat]
-    mov rax, [rax + 'T' * 128 + 3 * 32 + 1 * 8]
-    mov rdx, INF
-    cmp rax, rdx
-    jae bad_input
-
-    # ---- print rax in decimal ----
-    lea rsi, [rip + outbuf + 31]
-    mov byte ptr [rsi], 10
-    mov ecx, 10
-3:  xor edx, edx
-    div rcx
-    add dl, '0'
-    dec rsi
-    mov [rsi], dl
-    test rax, rax
-    jnz 3b
-    lea rdx, [rip + outbuf + 32]
-    sub rdx, rsi
-    mov eax, SYS_WRITE
-    mov edi, 1
-    syscall
-
-    xor edi, edi
-    jmp exit
-
-# skip_blank: advance rsi past newline characters (bounded by r8).
-skip_blank:
-    cmp rsi, r8
-    jae bad_input
-    cmp byte ptr [rsi], 10
-    jne 1f
-    inc rsi
-    jmp skip_blank
-1:  ret
-
-# line_len: rcx = length of the line at rsi (up to '\n' or r8).
-line_len:
-    xor ecx, ecx
-1:  lea rax, [rsi + rcx]
-    cmp rax, r8
-    jae 2f
-    cmp byte ptr [rax], 10
-    je  2f
-    inc rcx
-    jmp 1b
-2:  ret
-
-# bfs: layout r12 (side nm), source door r14. Fills dist[cell] (INF if
-# unreachable). Clobbers rax, rcx, rdx, rsi, rdi, r8-r11, r15.
-bfs:
-    mov r15, [rip + nm]
-    mov rcx, r15
-    imul rcx, r15                    # cells
-    lea rdi, [rip + dist]
-    mov rax, INF
-1:  mov [rdi + rcx * 8 - 8], rax
-    dec rcx
-    jnz 1b
-    lea rax, [rip + mport]
-    mov rax, [rax + r14 * 8]         # source cell
-    mov qword ptr [rdi + rax * 8], 0
-    lea rsi, [rip + bfsq]
-    mov [rsi], rax
-    xor r8d, r8d                     # head
-    mov r9d, 1                       # tail
-bfs_loop:
-    cmp r8, r9
-    jae bfs_done
-    mov rax, [rsi + r8 * 8]
-    inc r8
-    mov r10, [rdi + rax * 8]
-    inc r10                          # distance of neighbours
-    xor edx, edx
-    div r15                          # rax = row, rdx = col
-    mov r11, rax
-    # try the four neighbours: (r11 + dr, rdx + dc)
-    test r11, r11
-    jz  1f
-    lea rax, [r11 - 1]
-    mov rcx, rdx
-    call bfs_visit
-1:  lea rax, [r11 + 1]
-    cmp rax, r15
-    jae 2f
-    mov rcx, rdx
-    call bfs_visit
-2:  test rdx, rdx
-    jz  3f
-    mov rax, r11
-    lea rcx, [rdx - 1]
-    call bfs_visit
-3:  lea rcx, [rdx + 1]
-    cmp rcx, r15
-    jae bfs_loop
-    mov rax, r11
-    call bfs_visit
-    jmp bfs_loop
-bfs_done:
-    ret
-
-# bfs_visit: cell (rax, rcx) at distance r10, if open and unseen.
-# Keeps rdx, r11. Clobbers rax, rcx.
-bfs_visit:
-    push rdx
-    mov rdx, r15
-    inc rdx
-    imul rdx, rax
-    add rdx, rcx
-    cmp byte ptr [r12 + rdx], '.'
-    jne 1f
-    imul rax, r15
-    add rax, rcx                     # cell id
-    mov rdx, INF
-    cmp [rdi + rax * 8], rdx
-    jne 1f
-    mov [rdi + rax * 8], r10
-    mov [rsi + r9 * 8], rax
-    inc r9
-1:  pop rdx
-    ret
-
-# dijkstra: template r12 (side nr), matrices r13, source node rax.
-# Node = cell * 4 + door (0 N, 1 E, 2 S, 3 W). Fills dist[node].
-dijkstra:
-    push rbx
-    push rbp
-    push r14
+    # ---- templates: one list of pieces per route ----
+    lea rbx, [rip + buf]
+    lea r13, [rip + pieces]
+    mov r15d, offset routes
+template:
+    mov r11d, offset templates
     push r15
-    mov rbp, rax
-    lea r15, [rip + dist]
-    lea r14, [rip + heap]
-    mov rcx, [rip + nr]
-    imul rcx, rcx
-    shl rcx, 2                       # nodes
-    mov rax, INF
-1:  mov [r15 + rcx * 8 - 8], rax
-    dec rcx
-    jnz 1b
-    mov qword ptr [rip + hsize], 0
-    xor eax, eax
-    mov rdx, rbp
-    call relax
-dj_loop:
-    # pop min -> rbx = d, rbp = node
-    mov rcx, [rip + hsize]
-    test rcx, rcx
-    jz  dj_done
-    dec rcx
-    mov [rip + hsize], rcx
-    mov rbx, [r14]
-    mov rbp, [r14 + 8]
-    mov rax, rcx
-    shl rax, 4
-    mov rdx, [r14 + rax + 8]         # last node
-    mov rax, [r14 + rax]             # last dist
-    xor esi, esi                     # i
-sift_down:
-    lea rdi, [rsi * 2 + 1]           # child
-    cmp rdi, rcx
-    jae sift_place
-    lea r8, [rdi + 1]
-    cmp r8, rcx
-    jae 1f
-    mov r9, rdi
-    shl r9, 4
-    mov r9, [r14 + r9]
-    shl r8, 4
-    cmp [r14 + r8], r9
-    jae 1f
-    inc rdi
-1:  mov r8, rdi
-    shl r8, 4
-    cmp [r14 + r8], rax
-    jae sift_place
-    movdqu xmm0, [r14 + r8]
-    mov r9, rsi
-    shl r9, 4
-    movdqu [r14 + r9], xmm0
-    mov rsi, rdi
-    jmp sift_down
-sift_place:
-    shl rsi, 4
-    mov [r14 + rsi], rax
-    mov [r14 + rsi + 8], rdx
-
-    cmp rbx, [r15 + rbp * 8]
-    ja  dj_loop                      # stale entry
-
-    # cell, door, row, col
-    mov r10, rbp
-    and r10, 3                       # door
-    mov rax, rbp
-    shr rax, 2
-    mov r9, rax                      # cell
-    xor edx, edx
-    div qword ptr [rip + nr]
-    mov r11, rdx                     # col
-    mov rcx, rax                     # row
-    mov rdx, [rip + nr]
-    inc rdx
-    imul rdx, rcx
-    add rdx, r11
-    movzx eax, byte ptr [r12 + rdx]  # room name in this cell
-    shl rax, 7
-    add rax, r13
-    mov rdx, r10
-    shl rdx, 5
-    add rax, rdx                     # &mat[name][door][0]
-    push rcx                         # row
-    push rax
-    # moves to the other doors of this cell
-    xor ecx, ecx
-dj_inner:
-    mov rax, [rsp]
-    mov rax, [rax + rcx * 8]
-    mov rdx, INF
-    cmp rax, rdx
-    jae 1f
-    add rax, rbx
-    lea rdx, [r9 * 4 + rcx]
-    push rcx
-    call relax
-    pop rcx
-1:  inc rcx
-    cmp rcx, 4
-    jb  dj_inner
-    pop rax
-    pop rcx                          # row
-    # step through this door into the neighbouring cell
-    lea rax, [rbx + 1]
-    mov rdi, [rip + nr]
-    cmp r10, 0
-    je  dj_n
-    cmp r10, 1
-    je  dj_e
-    cmp r10, 2
-    je  dj_s
-    test r11, r11                    # W
-    jz  dj_loop
-    lea rdx, [r9 * 4 - 4 + 1]
-    call relax
-    jmp dj_loop
-dj_n:
-    test rcx, rcx
-    jz  dj_loop
-    mov rdx, r9
-    sub rdx, rdi
-    lea rdx, [rdx * 4 + 2]
-    call relax
-    jmp dj_loop
-dj_e:
-    lea rdx, [r11 + 1]
-    cmp rdx, rdi
-    jae dj_loop
-    lea rdx, [r9 * 4 + 4 + 3]
-    call relax
-    jmp dj_loop
-dj_s:
-    lea rdx, [rcx + 1]
-    cmp rdx, rdi
-    jae dj_loop
-    lea rdx, [r9 + rdi]
-    lea rdx, [rdx * 4]
-    call relax
-    jmp dj_loop
-dj_done:
+    call connect
     pop r15
-    pop r14
-    pop rbp
+    movzx eax, byte ptr [rbx + 9]
+    movzx ebp, byte ptr [number + rax]
+    shl ebp, 3                       # index of its first pair
+.irp doors, 01, 02, 03, 12, 13, 23
+    .equ A, \doors / 10
+    .equ B, \doors % 10
+    mov eax, [floods + A * 4]
+    xor ecx, ecx
+    cmp eax, [floods + B * 4]
+    sete cl
+    neg eax
+    sbb eax, eax                     # A is reached at all
+    and ecx, eax
+    xor eax, eax
+    cmp qword ptr [lenA + rbp * 8], 0
+    setne al
+    cmp eax, ecx                     # must connect what the layout connects
+    jne general
+    test eax, eax
+    jz  5f
+    mov [r15], ebp
+    mov eax, [templates + CELLS + A * 4]
+    mov edx, [templates + CELLS + B * 4]
+    mov r8d, A
+    mov r9d, B
+    call route
+    mov [r15 + 4], r13d
+    add r15d, 8
+5:  inc ebp
+.endr
+    call next_room
+    jb  template
+
+    # ---- nine levels ----
+    mov r12d, offset lenA
+    mov r14d, offset lenB
+    mov ebx, LEVELS
+level:
+    mov edi, offset routes
+    mov esi, offset pieces
+6:  mov r8d, [rdi + 4]               # end of its pieces
+    mov eax, r8d
+    sub eax, esi
+    shr eax, 1
+    dec rax                          # steps between cells
+    xor ecx, ecx
+    test al, 1                       # an odd number of pieces?
+    jnz 7f
+    movzx edx, word ptr [rsi]
+    add rax, [r12 + rdx * 8]
+    add rsi, 2
+    cmp esi, r8d
+    je  8f
+7:  movzx edx, word ptr [rsi]
+    movzx r9d, word ptr [rsi + 2]
+    add rax, [r12 + rdx * 8]
+    add rcx, [r12 + r9 * 8]
+    add rsi, 4
+    cmp esi, r8d
+    jne 7b
+8:  add rax, rcx
+    mov edx, [rdi]
+    mov [r14 + rdx * 8], rax
+    add rdi, 8
+    cmp edi, r15d
+    jb  6b
+    xchg r12, r14
+    dec ebx
+    jnz level
+    movzx eax, byte ptr [number + 'T']
+    shl eax, 6
+    mov rax, [r12 + rax + 4 * 8]     # east - west
+    test rax, rax
+    jz  bad_input
+    jmp print_u64
+
+# eax = offset of a grid in the first room; fills block r11 except DOORS.
+# eax = offset of the line after it. Clobbers rcx, rdx, rdi.
+measure:
+    mov [r11 + START], eax
+    mov edi, eax
+    xor ecx, ecx
+    add rax, rbx
+1:  cmp byte ptr [rax + rcx], 10
+    je  2f
+    inc ecx
+    cmp ecx, MAXN
+    jbe 1b
+    jmp too_big
+2:  test ecx, ecx
+    jz  bad_input
+    lea edx, [rcx + 1]
+    mov [r11 + STRIDE], edx
+    mov [r11 + BACK + 8], edx        # south
+    neg edx
+    mov [r11 + BACK], edx            # north
+    mov dword ptr [r11 + BACK + 4], 1
+    mov dword ptr [r11 + BACK + 12], -1
+    neg edx
+    mov eax, ecx
+    imul eax, edx
+    add edi, eax                     # end
+    sub eax, edx                     # last row
+    shr ecx, 1                       # middle
+    mov [r11 + CELLS], ecx
+    add eax, ecx
+    mov [r11 + CELLS + 8], eax
+    mov eax, ecx
+    imul eax, edx
+    mov [r11 + CELLS + 12], eax
+    lea eax, [rax + rdx - 2]
+    mov [r11 + CELLS + 4], eax
+    mov eax, edi
+    ret
+
+next_room:                           # flags: below if there is another
+    mov eax, [roomsize]
+    lea rbx, [rbx + rax]
+1:  cmp rbx, r14
+    jae 2f
+    cmp byte ptr [rbx], 10
+    jne 2f
+    inc rbx
+    jmp 1b
+2:  cmp rbx, r14
+    ret
+
+# Flood grid r11 of room rbx from each door not reached yet. Fills floods and info,
+# leaves rsi = grid. Clobbers rax, rcx, rdx, rdi, r8, r9, r12, r15, rbp.
+connect:
+    mov esi, [r11 + START]
+    add rsi, rbx
+    mov r12d, [r11 + STRIDE]
+    lea r15d, [r10 + 1]              # first flood of this grid
+    mov rbp, r12
+    neg rbp
+.irp door, 0, 1, 2, 3
+    mov eax, [r11 + CELLS + \door * 4]
+    xor r8d, r8d
+    movzx ecx, byte ptr [rsi + rax]
+    movzx ecx, byte ptr [r11 + DOORS + rcx]
+    bt  ecx, \door
+    jnc 1f                           # closed
+    mov r8d, [info + rax * 8 + 4]
+    cmp r8d, r15d
+    jae 1f                           # reached already
+    or  eax, \door << 12
+    inc r10d
+    call flood
+    mov r8d, r10d
+1:  mov [floods + \door * 4], r8d
+.endr
+    ret
+
+# Visit everything reachable from entry eax, breadth first: with a queue, a cell does
+# not have to wait for its predecessor. Seeing a cell twice means a cycle.
+flood:
+    push rbx
+    mov ebx, offset queue
+    mov [rbx], eax
+    lea edi, [rbx + 4]
+1:  mov r8d, [rbx]
+    add ebx, 4
+    mov eax, r8d
+    and eax, 0xfff                   # cell
+    cmp [info + rax * 8 + 4], r15d
+    jae general
+    mov [info + rax * 8], r8d
+    mov [info + rax * 8 + 4], r10d
+    lea r9, [rsi + rax]
+    movzx edx, byte ptr [r9]
+    movzx edx, byte ptr [r11 + DOORS + rdx]
+    mov ecx, r8d
+    shr ecx, 12
+    and ecx, 3
+    btr edx, ecx                     # not back out the way in
+    and r8d, 0xffff0fff
+    PUSH_IF 0, rbp
+    PUSH_IF 1, 1
+    PUSH_IF 2, r12
+    PUSH_IF 3, -1
+    cmp ebx, edi
+    jb  1b
     pop rbx
     ret
 
-# relax: node rdx reached with distance rax; update and push if better.
-# Uses r14 = heap, r15 = dist. Clobbers rcx, rsi, rdi, xmm0.
-relax:
-    cmp rax, [r15 + rdx * 8]
-    jae 2f
-    mov [r15 + rdx * 8], rax
-    mov rcx, [rip + hsize]
-    cmp rcx, HEAPMAX
+# steps between cells eax and edx of a flooded tree -> rax. Clobbers rcx, rdx, r8, r9.
+tree_distance:
+    mov eax, [info + rax * 8]
+    mov edx, [info + rdx * 8]
+    mov r9d, edx
+    shr r9d, 16                      # the flood usually started at the first one
+    cmp eax, 0x10000
+    jb  3f
+    xor r9d, r9d
+1:  cmp eax, edx
+    je  3f
+    jb  2f
+    xchg eax, edx
+2:  PARENT edx, r8d                  # the deeper one steps up
+    inc r9d
+    jmp 1b
+3:  mov rax, r9
+    ret
+
+# Append the route between cells eax (door r8d) and edx (door r9d) to r13.
+# Clobbers rax, rcx, rdx, rdi, r8, r9, r12.
+route:
+    mov eax, [info + rax * 8]
+    mov edx, [info + rdx * 8]
+1:  cmp eax, edx
+    je  3f
+    jb  2f
+    xchg eax, edx
+    xchg r8d, r9d
+2:  mov ecx, edx
+    and ecx, 0xfff
+    movzx r12d, byte ptr [rsi + rcx]
+    mov ecx, edx
+    shr ecx, 12
+    and ecx, 3
+    lea edi, [r9 + rcx * 4]
+    PARENT edx, r9d
+    call 4f
+    jmp 1b
+3:  and eax, 0xfff
+    movzx r12d, byte ptr [rsi + rax]
+    lea edi, [r9 + r8 * 4]
+4:  movzx edi, byte ptr [pair + rdi] # room r12, doors rdi
+    movzx r12d, byte ptr [number + r12]
+    lea edi, [rdi + r12 * 8]
+    cmp r13, offset pieces + MAXPIECE * 2
+    jae too_big
+    mov [r13], di
+    add r13, 2
+    ret
+
+# ---- any graph: relax door-to-door lengths until nothing changes ----
+general:
+    mov rsp, offset general_stack
+    vpbroadcastq ymm7, [rip + infinite]
+    mov edi, offset matrix0
+1:  vmovdqa [rdi], ymm7
+    add rdi, 32
+    cmp rdi, offset matrixB + 256 * 128
+    jb  1b
+    vpxor xmm0, xmm0, xmm0
+    mov edi, offset matrix0 + '.' * 128
+    vmovdqa [rdi], ymm0
+    vmovdqa [rdi + 32], ymm0
+    vmovdqa [rdi + 64], ymm0
+    vmovdqa [rdi + 96], ymm0
+    mov r13d, offset matrix0         # lengths one level down
+    mov r11d, offset layouts
+    mov r10d, offset matrixA         # result
+    mov dword ptr [levels_left], LEVELS + 1
+general_level:
+    lea rbx, [rip + buf]
+general_room:
+    movzx edi, byte ptr [rbx + 6]    # name; moved if the first pass got to it
+    test edi, edi
+    jnz 2f
+    movzx edi, byte ptr [rbx + 9]
+2:  shl edi, 7
+    add rdi, r10
+    call solve
+    call next_room
+    jb  general_room
+    dec dword ptr [levels_left]
+    jz  3f
+    mov r11d, offset templates
+    mov eax, offset matrixA
+    mov ecx, offset matrixB
+    mov r13d, r10d
+    cmp r10d, eax
+    mov r10d, eax
+    cmove r10d, ecx
+    jmp general_level
+3:  mov rax, [r10 + 'T' * 128 + 3 * 32 + 8]
+    mov rdx, INF
+    cmp rax, rdx
     jae bad_input
-    lea rsi, [rcx + 1]
-    mov [rip + hsize], rsi
-sift_up:
-    test rcx, rcx
-    jz  1f
-    lea rsi, [rcx - 1]
-    shr rsi, 1                       # parent
-    mov rdi, rsi
-    shl rdi, 4
-    cmp [r14 + rdi], rax
-    jbe 1f
-    movdqu xmm0, [r14 + rdi]
-    shl rcx, 4
-    movdqu [r14 + rcx], xmm0
-    mov rcx, rsi
-    jmp sift_up
-1:  shl rcx, 4
-    mov [r14 + rcx], rax
-    mov [r14 + rcx + 8], rdx
-2:  ret
+    jmp print_u64
 
-usage:
-    lea rsi, [rip + msg_usage]
-    mov edx, msg_usage_len
-    jmp die
-open_failed:
-    lea rsi, [rip + msg_open]
-    mov edx, msg_open_len
-    jmp die
-bad_input:
-    lea rsi, [rip + msg_bad]
-    mov edx, msg_bad_len
-die:
-    mov eax, SYS_WRITE
-    mov edi, 2
-    syscall
-    mov edi, 1
-exit:
-    mov eax, SYS_EXIT
-    syscall
+# 4x4 door-to-door lengths of grid r11 of room rbx -> rdi, from the lengths at r13
+solve:
+    mov esi, [r11 + START]
+    add rsi, rbx
+    mov r12d, [r11 + STRIDE]
+    xor r8d, r8d                     # source door
+solve_source:
+    mov eax, offset dist
+1:  vmovdqa [rax], ymm7
+    add rax, 32
+    cmp rax, offset dist + (MAXN + 3) * (MAXN + 1) * 32
+    jb  1b
+    # cell c is kept at dist + (c + MAXN + 1) * 32
+    mov eax, [r11 + CELLS + r8 * 4]
+    shl eax, 5
+    lea ecx, [rax + r8 * 8]
+    mov qword ptr [dist + (MAXN + 1) * 32 + rcx], 0
+solve_sweep:
+    xor r9d, r9d                     # changed?
+    xor r15d, r15d                   # cell
+    mov r14, r12
+    imul r14, r12
+    sub r14, r12                     # cells
+solve_cell:
+    movzx eax, byte ptr [rsi + r15]
+    cmp al, 10
+    je  solve_next
+    shl eax, 7
+    add rax, r13                     # its lengths
+    mov rcx, r15
+    shl rcx, 5
+    add rcx, offset dist + (MAXN + 1) * 32
+    # arrivals: through each door, or already there
+    mov rdx, r12
+    shl rdx, 5
+    vmovdqa ymm0, [rcx]
+    mov rbp, rcx
+    sub rbp, rdx
+    mov rbp, [rbp + 16]              # north neighbour's south door
+    mov [rsp - 40], rbp
+    mov rbp, [rcx + 32 + 24]
+    mov [rsp - 32], rbp
+    mov rbp, [rcx + rdx]
+    mov [rsp - 24], rbp
+    mov rbp, [rcx - 32 + 8]
+    mov [rsp - 16], rbp
+    vpcmpeqd ymm2, ymm2, ymm2
+    vmovdqu ymm1, [rsp - 40]
+    vpsubq ymm1, ymm1, ymm2          # one step
+    vpcmpgtq ymm3, ymm0, ymm1
+    vblendvpd ymm0, ymm0, ymm1, ymm3
+    vmovapd ymm4, ymm0
+.irp door, 0, 1, 2, 3                # and on to the other doors
+    vpermq ymm1, ymm0, \door * 0x55
+    vpaddq ymm1, ymm1, [rax + \door * 32]
+    vpcmpgtq ymm3, ymm4, ymm1
+    vblendvpd ymm4, ymm4, ymm1, ymm3
+.endr
+    vpcmpgtq ymm3, ymm7, ymm4        # keep infinity where it was
+    vblendvpd ymm4, ymm7, ymm4, ymm3
+    vpcmpeqq ymm3, ymm4, [rcx]
+    vmovmskpd edx, ymm3
+    xor edx, 15
+    or  r9d, edx
+    vmovapd [rcx], ymm4
+solve_next:
+    inc r15
+    cmp r15, r14
+    jb  solve_cell
+    test r9d, r9d
+    jnz solve_sweep
+.irp door, 0, 1, 2, 3
+    mov eax, [r11 + CELLS + \door * 4]
+    shl eax, 5
+    mov rax, [dist + (MAXN + 1) * 32 + rax + \door * 8]
+    mov [rdi + \door * 8], rax
+.endr
+    add rdi, 32
+    inc r8d
+    cmp r8d, 4
+    jb  solve_source
+    mov r14d, offset buf             # end of input again
+    add r14, [input_length]
+    ret
 
-.section .bss
-.lcomm curmat,  8
-.lcomm nxtmat,  8
-.lcomm level,   8
-.lcomm roomi,   8
-.lcomm doori,   8
-.lcomm curname, 8
+.section .rodata
+.balign 8
+infinite: .quad INF
+.bss
+input_length: .skip 8
+levels_left: .skip 8
+.balign 64
+        .skip 1024
+general_stack:
