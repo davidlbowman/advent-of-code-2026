@@ -1,208 +1,99 @@
-# Advent of Code 2026 - Day 10, Part 1
-# x86-64 Linux, raw syscalls, no libc.
-# Each robot sits in its own walled-off pocket with exactly one shelter,
-# so a region's cost is the sum of robot-to-shelter distances. Per region,
-# run a multi-source BFS from the shelters directly over the input buffer
-# (neighbours are +-1 and +-line stride), sum the distances at the robots,
-# and multiply the region sums together.
+# Advent of Code 2026 - Day 10, Part 1: product over regions of the summed
+# robot-to-shelter distances.
+# Per region, one breadth-first flood from all shelters at once, in the input buffer
+# itself: visited cells turn into walls. Neighbours are queued without branching.
+# Regions must be enclosed by walls.
+.include "lib.inc"
 
-.intel_syntax noprefix
-.globl _start
+.bss
+.balign 64
+queue:  .skip BUFSZ * 8              # position, distance (dwords)
 
-.equ SYS_READ,  0
-.equ SYS_WRITE, 1
-.equ SYS_OPEN,  2
-.equ SYS_CLOSE, 3
-.equ SYS_EXIT,  60
-
-.equ BUFSZ, 1 << 20
-
-.section .bss
-.lcomm buf,    BUFSZ
-.lcomm dist,   BUFSZ * 4
-.lcomm queue,  BUFSZ * 4
-.lcomm outbuf, 32
-
-.section .rodata
-msg_usage: .ascii "usage: part1 <input-file>\n"
-.equ msg_usage_len, . - msg_usage
-msg_open:  .ascii "error: cannot open input\n"
-.equ msg_open_len, . - msg_open
-
-.section .text
-_start:
-    cmp qword ptr [rsp], 2           # argc
-    jb  usage
-    mov rdi, [rsp + 16]              # argv[1]
-
-    mov eax, SYS_OPEN
-    xor esi, esi
-    xor edx, edx
-    syscall
-    test rax, rax
-    js  open_failed
-    mov rbx, rax                     # rbx = fd
-
-    xor ebp, ebp                     # rbp = bytes read
-read_loop:
-    mov rdx, BUFSZ
-    sub rdx, rbp
-    jz  read_done
-    mov eax, SYS_READ
-    mov rdi, rbx
-    lea rsi, [rip + buf]
-    add rsi, rbp
-    syscall
-    test rax, rax
-    jle read_done
-    add rbp, rax
-    jmp read_loop
-read_done:
-    mov eax, SYS_CLOSE
-    mov rdi, rbx
-    syscall
-
-    mov r15, rbp                     # r15 = length
-    lea r8,  [rip + buf]
-    lea r9,  [rip + dist]
-    lea r10, [rip + queue]
-    mov r14d, 1                      # r14 = product
-    xor r12d, r12d                   # r12 = region start
-
+BEGIN
+    mov r14d, 1                      # product
+    xor r12d, r12d                   # region start
+    vpbroadcastb ymm2, [rip + shelter]
 region:
-    cmp r12, r15
-    jae print
-    cmp byte ptr [r8 + r12], 10
+    cmp r12, rbp
+    jae done
+    cmp byte ptr [rsi + r12], 10
     jne 1f
     inc r12
     jmp region
-
-1:  # stride = first line length + 1
-    mov rcx, r12
-2:  cmp rcx, r15
+1:  mov r13, r12                     # line length
+2:  inc r13
+    cmp r13, rbp
     jae 3f
-    cmp byte ptr [r8 + rcx], 10
-    je  3f
-    inc rcx
-    jmp 2b
-3:  mov rbx, rcx
-    sub rbx, r12
-    inc rbx                          # rbx = stride
-
-    # region end r13: first '\n' followed by '\n' or EOF
-4:  cmp rcx, r15
+    cmp byte ptr [rsi + r13], 10
+    jne 2b
+3:  sub r13, r12
+    inc r13                          # r13 = stride
+    mov r15, r12
+4:  add r15, r13                     # r15 = region end
+    cmp r15, rbp
     jae 5f
-    cmp byte ptr [r8 + rcx], 10
-    jne 6f
-    lea rax, [rcx + 1]
-    cmp rax, r15
-    jae 5f
-    cmp byte ptr [r8 + rax], 10
-    je  5f
-6:  inc rcx
-    jmp 4b
-5:  mov r13, rcx
+    cmp byte ptr [rsi + r15], 10
+    jne 4b
+5:  cmp r15, rbp
+    cmova r15, rbp
 
-    # init distances, enqueue shelters
-    xor edi, edi                     # rdi = queue tail
-    mov rcx, r12
-7:  cmp rcx, r13
-    jae 8f
-    mov dword ptr [r9 + rcx*4], -1
-    cmp byte ptr [r8 + rcx], 'S'
-    jne 9f
-    mov dword ptr [r9 + rcx*4], 0
-    mov [r10 + rdi*4], ecx
-    inc rdi
-9:  inc rcx
+    lea r8, [rip + queue]            # r8 = head, r9 = tail
+    mov r9, r8
+6:  vpcmpeqb ymm0, ymm2, [rsi + r12] # shelters
+    vpmovmskb eax, ymm0
+    mov rdx, r15
+    sub rdx, r12
+    cmp rdx, 32
+    jae 7f
+    bzhi eax, eax, edx
+7:  test eax, eax
+    jz  8f
+    tzcnt edx, eax
+    blsr eax, eax
+    add edx, r12d
+    mov [r9], rdx
+    mov byte ptr [rsi + rdx], '#'
+    add r9, 8
     jmp 7b
+8:  add r12, 32
+    cmp r12, r15
+    jb  6b
 
-8:  # BFS
-    xor esi, esi                     # rsi = queue head
-bfs:
-    cmp rsi, rdi
-    jae bfs_done
-    mov ecx, [r10 + rsi*4]
-    inc rsi
-    mov edx, [r9 + rcx*4]
-    inc edx                          # edx = next distance
-    lea rax, [rcx + 1]
-    call visit
-    lea rax, [rcx - 1]
-    call visit
-    lea rax, [rcx + rbx]
-    call visit
-    mov rax, rcx
-    sub rax, rbx
-    call visit
-    jmp bfs
-
-bfs_done:
-    xor eax, eax                     # sum distances at robots
-    mov rcx, r12
-10: cmp rcx, r13
-    jae 11f
-    cmp byte ptr [r8 + rcx], '@'
-    jne 12f
-    mov edx, [r9 + rcx*4]
-    add rax, rdx
-12: inc rcx
-    jmp 10b
-11: imul r14, rax
-    mov r12, r13
-    jmp region
-
-# visit cell rax with distance edx (rdi = queue tail)
-visit:
-    cmp rax, r12
-    jb  13f
-    cmp rax, r13
-    jae 13f
-    mov r11b, [r8 + rax]
-    cmp r11b, '#'
-    je  13f
-    cmp r11b, 10
-    je  13f
-    cmp dword ptr [r9 + rax*4], -1
-    jne 13f
-    mov [r9 + rax*4], edx
-    mov [r10 + rdi*4], eax
-    inc rdi
-13: ret
-
-print:
-    mov rax, r14
-    lea rsi, [rip + outbuf + 31]
-    mov byte ptr [rsi], 10
-    mov ecx, 10
-14: xor edx, edx
-    div rcx
-    add dl, '0'
-    dec rsi
-    mov [rsi], dl
-    test rax, rax
-    jnz 14b
-    lea rdx, [rip + outbuf + 32]
-    sub rdx, rsi
-    mov eax, SYS_WRITE
-    mov edi, 1
-    syscall
-
+    xor ebx, ebx                     # sum of distances
+    mov rdx, r13
+    neg rdx
+    jmp 10f
+.balign 32
+9:  mov r10, [r8]
+    add r8, 8
+    mov ecx, r10d
+    add rcx, rsi
+    mov rax, 1 << 32
+    add r10, rax                     # neighbours are one step further
+    mov r11, r10
+    shr r11, 32
+.irp d, 1, -1, r13, rdx
+    movzx eax, byte ptr [rcx + \d]
+    mov byte ptr [rcx + \d], '#'
     xor edi, edi
-    jmp exit
+    cmp eax, '@'
+    cmove edi, r11d                  # a robot: add its distance
+    add ebx, edi
+    lea rdi, [r10 + \d]              # position and distance
+    mov [r9], rdi
+    xor edi, edi
+    cmp eax, '#'
+    setne dil                        # queued only if it was open
+    lea r9, [r9 + rdi * 8]
+.endr
+10: cmp r8, r9
+    jb  9b
+    imul r14, rbx
+    mov r12, r15
+    jmp region
+done:
+    mov rax, r14
+    jmp print_u64
 
-usage:
-    lea rsi, [rip + msg_usage]
-    mov edx, msg_usage_len
-    jmp die
-open_failed:
-    lea rsi, [rip + msg_open]
-    mov edx, msg_open_len
-die:
-    mov eax, SYS_WRITE
-    mov edi, 2
-    syscall
-    mov edi, 1
-exit:
-    mov eax, SYS_EXIT
-    syscall
+.section .rodata
+shelter: .ascii "S"
