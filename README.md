@@ -10,7 +10,9 @@ This repo is an experiment in solving Advent of Code entirely with AI:
 
 The human doesn't know assembly and isn't going to learn it. If the answer is accepted, the code is done.
 
-At least, that was the plan. After day 12 the human asked for more: make every day as fast as humanly possible, write it all again in a brand-new language called Blood, and say which is faster. [That story is below](#the-sequel-assembly-against-blood).
+At least, that was the plan. After day 12 the human asked for more: make every day as fast as humanly possible, write it all again in a brand-new language called Blood, and say which is faster. [Assembly won](#results-assembly-against-blood):
+
+![Two sliding balls per day, one for assembly and one for Blood. The assembly ball is faster every day.](docs/race.svg)
 
 ## Running
 
@@ -71,26 +73,13 @@ The whole process is one command, the [`/aoc`](.claude/skills/aoc/SKILL.md) skil
 3. Submit the answer and say whether it was right. The AI records the time and commits.
 4. For part 2, paste the Part Two text with `/aoc`, since the site shows it only to logged-in users.
 
-## The sequel: assembly against Blood
+## Results: assembly against Blood
 
-**Act 1: assembly was not automatically fast.** The first versions were written to get an accepted answer quickly, and it showed: day 10 part 2 took 45 ms, day 6 part 1 took 24 ms. The AI rewrote all 23 programs, and together they went from 122 ms to under 5 ms, about 26 times faster. The largest gains came from better algorithms, not from clever instructions. After that, most of the programs were so short that starting the process and touching fresh memory cost more than solving the puzzle.
+**Assembly is faster**, in all 23 programs. Both languages use the same algorithms.
 
-**Act 2: the same again in Blood.** [Blood](https://github.com/anomalyco/blood) is a new compiled language, still at version 0.0.19. The AI had never written any, so it read the documentation and the standard library's source, then ported all 23 programs with the same algorithms. The first ports gave the right answers but were often two to four times slower than the assembly at solving. Three things closed most of that gap:
+| | All 23 programs |
+|---|---:|
+| **Assembly** | **4.65 ms** |
+| [Blood](https://github.com/anomalyco/blood) 0.0.19 | 7.42 ms (1.6× as long) |
 
-- **Staying off the heap.** Blood's first memory allocation costs about 45 µs in the static build, longer than many of these puzzles take to solve. Most of the programs now never allocate.
-- **Linking statically.** This cut the time of a small program from about 0.4 ms to 0.2 ms.
-- **Helping the compiler drop safety checks.** Blood checks every array access unless it can prove the access is safe, so one of the hottest loops, in day 10, is written to make that provable. Many checks remain, and they are part of why Blood is still behind.
-
-At one point Blood appeared to be beating the assembly. It wasn't: some of its work was happening before the stopwatch started. The timer was fixed, and the lead disappeared.
-
-**The verdict: assembly is faster.** Every one of the 23 programs finishes sooner in assembly, though for day 10 part 1 the solving itself is a tie. A typical Blood program takes about 1.5 times as long in total, or 1.3 times counting only the solving. That is close for a language that checks its memory accesses, and unlike the assembly, a human could probably read it. None has.
-
-All 23 programs added up, median times:
-
-| | Total run time | Solving only |
-|---|---:|---:|
-| First version, assembly | 121.9 ms | not measured |
-| **Fast assembly** | **4.6 ms** | **2.2 ms** |
-| Blood | 7.4 ms | 3.8 ms |
-
-Every program's times, and how they were measured, are in [docs/benchmarks.md](docs/benchmarks.md).
+The time of every program is in [docs/benchmarks.md](docs/benchmarks.md).

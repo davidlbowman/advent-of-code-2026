@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 738" width="800" height="738" role="img" aria-labelledby="t d">
+<title id="t">Assembly against Blood: a race for each day</title>
+<desc id="d">Two balls per day slide back and forth, faster for the faster program. All days: assembly 4.65 ms, Blood 7.42 ms. Assembly is faster every day.</desc>
+<style>
+svg{--bg:#fff;--t:#191919;--s:#666;--g:#e7e7e7;--a:#257de0;--l:#f47230}
+@media (prefers-color-scheme:dark){svg{--bg:#191919;--t:#efefef;--s:#9c9c9c;--g:#303030;--a:#338ced;--l:#e76624}}
+text{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:var(--s)}
+.t{fill:var(--t)} .b{font-weight:600} .h{font-size:18px;font-weight:600;fill:var(--t)}
+.n{text-anchor:end;font-variant-numeric:tabular-nums}
+.g{stroke:var(--g);stroke-width:2;stroke-linecap:round}
+.a{fill:var(--a)} .l{fill:var(--l)}
+.m{animation:slide 1.2s linear infinite alternate}
+@keyframes slide{to{transform:translateX(434px)}}
+@media (prefers-reduced-motion:reduce){.m{animation:none}}
+</style>
+<rect width="800" height="738" rx="8" fill="var(--bg)"/>
+<text class="h" x="24" y="34">Assembly is faster every day</text>
+<circle class="a" cx="31" cy="58" r="7"/><text class="t" x="44" y="62">Assembly</text>
+<circle class="l" cx="127" cy="58" r="7"/><text class="t" x="140" y="62">Blood</text>
+<text class="n" x="640" y="62">Run time</text><text class="n" x="776" y="62">Blood takes</text>
+<line x1="24" y1="140" x2="776" y2="140" stroke="var(--g)"/>
+<text class="t b" x="24" y="114">All days</text>
+<line class="g" x1="112" y1="101" x2="560" y2="101"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="101" r="7"/>
+<text class="s n" x="640" y="105">4.65 ms</text>
+<line class="g" x1="112" y1="119" x2="560" y2="119"/><circle class="l m" style="animation-duration:1.915s" cx="119" cy="119" r="7"/>
+<text class="s n" x="640" y="123">7.42 ms</text>
+<text class="t n b" x="776" y="114">1.6×</text>
+<text class="t" x="24" y="174">Day 1</text>
+<line class="g" x1="112" y1="161" x2="560" y2="161"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="161" r="7"/>
+<text class="s n" x="640" y="165">0.23 ms</text>
+<line class="g" x1="112" y1="179" x2="560" y2="179"/><circle class="l m" style="animation-duration:1.558s" cx="119" cy="179" r="7"/>
+<text class="s n" x="640" y="183">0.30 ms</text>
+<text class="t n" x="776" y="174">1.3×</text>
+<text class="t" x="24" y="220">Day 2</text>
+<line class="g" x1="112" y1="207" x2="560" y2="207"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="207" r="7"/>
+<text class="s n" x="640" y="211">0.17 ms</text>
+<line class="g" x1="112" y1="225" x2="560" y2="225"/><circle class="l m" style="animation-duration:2.007s" cx="119" cy="225" r="7"/>
+<text class="s n" x="640" y="229">0.28 ms</text>
+<text class="t n" x="776" y="220">1.7×</text>
+<text class="t" x="24" y="266">Day 3</text>
+<line class="g" x1="112" y1="253" x2="560" y2="253"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="253" r="7"/>
+<text class="s n" x="640" y="257">0.42 ms</text>
+<line class="g" x1="112" y1="271" x2="560" y2="271"/><circle class="l m" style="animation-duration:1.688s" cx="119" cy="271" r="7"/>
+<text class="s n" x="640" y="275">0.58 ms</text>
+<text class="t n" x="776" y="266">1.4×</text>
+<text class="t" x="24" y="312">Day 4</text>
+<line class="g" x1="112" y1="299" x2="560" y2="299"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="299" r="7"/>
+<text class="s n" x="640" y="303">0.23 ms</text>
+<line class="g" x1="112" y1="317" x2="560" y2="317"/><circle class="l m" style="animation-duration:1.771s" cx="119" cy="317" r="7"/>
+<text class="s n" x="640" y="321">0.34 ms</text>
+<text class="t n" x="776" y="312">1.5×</text>
+<text class="t" x="24" y="358">Day 5</text>
+<line class="g" x1="112" y1="345" x2="560" y2="345"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="345" r="7"/>
+<text class="s n" x="640" y="349">0.24 ms</text>
+<line class="g" x1="112" y1="363" x2="560" y2="363"/><circle class="l m" style="animation-duration:1.905s" cx="119" cy="363" r="7"/>
+<text class="s n" x="640" y="367">0.38 ms</text>
+<text class="t n" x="776" y="358">1.6×</text>
+<text class="t" x="24" y="404">Day 6</text>
+<line class="g" x1="112" y1="391" x2="560" y2="391"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="391" r="7"/>
+<text class="s n" x="640" y="395">0.31 ms</text>
+<line class="g" x1="112" y1="409" x2="560" y2="409"/><circle class="l m" style="animation-duration:1.599s" cx="119" cy="409" r="7"/>
+<text class="s n" x="640" y="413">0.41 ms</text>
+<text class="t n" x="776" y="404">1.3×</text>
+<text class="t" x="24" y="450">Day 7</text>
+<line class="g" x1="112" y1="437" x2="560" y2="437"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="437" r="7"/>
+<text class="s n" x="640" y="441">0.33 ms</text>
+<line class="g" x1="112" y1="455" x2="560" y2="455"/><circle class="l m" style="animation-duration:1.584s" cx="119" cy="455" r="7"/>
+<text class="s n" x="640" y="459">0.44 ms</text>
+<text class="t n" x="776" y="450">1.3×</text>
+<text class="t" x="24" y="496">Day 8</text>
+<line class="g" x1="112" y1="483" x2="560" y2="483"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="483" r="7"/>
+<text class="s n" x="640" y="487">0.17 ms</text>
+<line class="g" x1="112" y1="501" x2="560" y2="501"/><circle class="l m" style="animation-duration:2.031s" cx="119" cy="501" r="7"/>
+<text class="s n" x="640" y="505">0.28 ms</text>
+<text class="t n" x="776" y="496">1.7×</text>
+<text class="t" x="24" y="542">Day 9</text>
+<line class="g" x1="112" y1="529" x2="560" y2="529"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="529" r="7"/>
+<text class="s n" x="640" y="533">0.38 ms</text>
+<line class="g" x1="112" y1="547" x2="560" y2="547"/><circle class="l m" style="animation-duration:1.626s" cx="119" cy="547" r="7"/>
+<text class="s n" x="640" y="551">0.51 ms</text>
+<text class="t n" x="776" y="542">1.4×</text>
+<text class="t" x="24" y="588">Day 10</text>
+<line class="g" x1="112" y1="575" x2="560" y2="575"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="575" r="7"/>
+<text class="s n" x="640" y="579">1.74 ms</text>
+<line class="g" x1="112" y1="593" x2="560" y2="593"/><circle class="l m" style="animation-duration:2.270s" cx="119" cy="593" r="7"/>
+<text class="s n" x="640" y="597">3.29 ms</text>
+<text class="t n" x="776" y="588">1.9×</text>
+<text class="t" x="24" y="634">Day 11</text>
+<line class="g" x1="112" y1="621" x2="560" y2="621"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="621" r="7"/>
+<text class="s n" x="640" y="625">0.22 ms</text>
+<line class="g" x1="112" y1="639" x2="560" y2="639"/><circle class="l m" style="animation-duration:1.762s" cx="119" cy="639" r="7"/>
+<text class="s n" x="640" y="643">0.33 ms</text>
+<text class="t n" x="776" y="634">1.5×</text>
+<text class="t" x="24" y="680">Day 12</text>
+<line class="g" x1="112" y1="667" x2="560" y2="667"/><circle class="a m" style="animation-duration:1.200s" cx="119" cy="667" r="7"/>
+<text class="s n" x="640" y="671">0.23 ms</text>
+<line class="g" x1="112" y1="685" x2="560" y2="685"/><circle class="l m" style="animation-duration:1.518s" cx="119" cy="685" r="7"/>
+<text class="s n" x="640" y="689">0.29 ms</text>
+<text class="t n" x="776" y="680">1.3×</text>
+<text x="24" y="720">Faster ball = faster program. Compare the two balls within a row; each row has its own speed scale.</text>
+</svg>
