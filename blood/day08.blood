@@ -1,0 +1,48 @@
+/// Day 8: a slice of a string that grows by a mirrored block at every step.
+///
+/// Step N appends letters 2N-1 down to N, so its block starts at L + N(N-1)/2 for a seed of
+/// length L, and offset i in the block copies position 2N-2-i. Follow each wanted position
+/// back to the seed: every hop takes about a square root.
+namespace day08
+
+@overflow(wrap)
+pub fn solve(d: [u8], n: u64, shift: u64, mut out: aoc.Out) {
+    let at: u64 = 0
+    while d[at] != ':' { at += 1 }
+    at += 1
+    while d[at] == ' ' { at += 1 }
+    let seed: u64 = at
+    while d[at] >= 'A' { at += 1 }
+    let len: u64 = at - seed
+    let start: u64 = aoc.next_number(d, mut at) + shift - 1
+    let count: u64 = aoc.next_number(d, mut at)
+    aoc.check(len > 0 && at <= n && start < 1125899906842624)
+    aoc.check(count <= 200)
+    for i in start..start + count {
+        let p: u64 = i
+        while p >= len {
+            let q: u64 = p - len
+            let step: u64 = (0.5 + (2.0 * q.to_f64() + 0.25).sqrt()).to_u64()
+            // rounding can push it one too far
+            let from: u64 = (step * (step - 1)) >> 1
+            if from > q {
+                step -= 1
+                from -= step
+            }
+            p = 2 * step - 2 - (q - from)
+        }
+        out.push_byte(d[seed + p])
+    }
+}
+
+namespace day08.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => day08.solve(d, n, 0, mut out) }?
+}
+
+namespace day08.part2
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => day08.solve(d, n, 100000000000000, mut out) }?
+}
