@@ -1,0 +1,728 @@
+/// Day 10: robots in walled-in pockets, and their shelters.
+namespace day10
+
+/// One region of the input: d[from..to], lines `stride` bytes apart.
+@derive(Copy)
+struct Region {
+    from: u64
+    to: u64
+    stride: u64
+}
+
+@inline(always)
+@overflow(wrap)
+fn next_region(d: [u8], n: u64, mut at: u64) -> Region {
+    while at < n && d[at] == '\n' { at += 1 }
+    let from: u64 = at
+    let stride: u64 = 0
+    while from + stride < n && d[from + stride] != '\n' { stride += 1 }
+    stride += 1
+    while at < n && d[at] != '\n' { at += stride }
+    if at > n { at = n }
+    Region { from, to: at, stride }
+}
+
+/// Product over the regions of the summed robot-to-shelter distances: one breadth-first
+/// flood from all shelters at once. Visited cells turn into walls, and neighbours are
+/// queued without branching.
+@overflow(wrap)
+pub fn part1(mut map: [u8], n: u64) -> u64 {
+    // position, distance << 32: a ring, since only the edge of the flood is waiting
+    let queue: [u64; 1024] = [0u64; 1024]
+    let product: u64 = 1
+    let at: u64 = 0
+    loop {
+        let g: Region = next_region(map, n, mut at)
+        if g.from >= n { break }
+        let tail: u64 = 0
+        let i: u64 = g.from
+        while i < g.to {
+            let m: u32 = aoc.mask32(map, i, 'S')
+            while m != 0 {
+                let s: u64 = i + m.trailing_zeros().to_u64()
+                m = m & (m - 1)
+                if s < g.to {
+                    queue[tail & 1023] = s
+                    map[s] = '#'
+                    tail += 1
+                }
+            }
+            i += 32
+        }
+        let step: [u64; 4] = [1, 0 - 1u64, g.stride, 0 - g.stride]
+        let sum: u64 = 0
+        let head: u64 = 0
+        while head < tail {
+            aoc.check(tail - head < 1020)
+            let q: u64 = queue[head & 1023]
+            head += 1
+            let p: u64 = q & 0xffffffff
+            let far: u64 = (q >> 32) + 1
+            for k in 0..4 {
+                let to: u64 = p + step[k]
+                let c: u8 = map[to]
+                map[to] = '#'
+                sum += if c == '@' { far } else { 0 }
+                queue[tail & 1023] = to | (far << 32)
+                tail += if c != '#' { 1 } else { 0 }
+            }
+        }
+        product *= sum
+    }
+    product
+}
+
+/// Where each of the four moves leads from a cell, and how far that is from the shelter.
+@derive(Copy)
+struct Moves {
+    /// four cells, then four distances, as little-endian words
+    bytes: [u8; 16]
+}
+
+@inline(always)
+@overflow(wrap)
+fn Moves.to(m: Moves, k: u64) -> u64 { std.bytes.load_u16_le(m.bytes, k * 2).to_u64() }
+
+/// Buffers used by one region after the other. All are allocated once, and the system only
+/// provides the parts that are touched. Those that must start empty are cleared after use.
+struct Scratch {
+    /// two robots: finished states, and a ring of queues
+    done: Vec<u32>
+    q0: Vec<u32>
+    q1: Vec<u32>
+    q2: Vec<u32>
+    /// more robots: sets of pairs, bit planes, pair tables, states met, and a ring of queues
+    reached: Vec<u8>
+    newest: Vec<u8>
+    coming: Vec<u8>
+    planes: Vec<u8>
+    tables: Vec<u8>
+    keys: Vec<u64>
+    moves: Vec<u16>
+    queues: [Vec<Open>; 4]
+}
+
+const PAIRS: u64 = 33554432
+const SETSIZE: u64 = 2097152
+const ARENA: u64 = 134217728
+const HASH: u64 = 4194304
+
+fn new_scratch() -> Scratch {
+    Scratch {
+        done: Vec.filled(PAIRS / 32, 0)
+        q0: Vec.filled(PAIRS / 2, 0)
+        q1: Vec.filled(PAIRS / 2, 0)
+        q2: Vec.filled(PAIRS / 2, 0)
+        reached: Vec.filled(SETSIZE, 0)
+        newest: Vec.filled(SETSIZE, 0)
+        coming: Vec.filled(SETSIZE, 0)
+        planes: Vec.filled(8 * SETSIZE, 0)
+        tables: Vec.filled(ARENA, 0)
+        keys: Vec.filled(HASH, 0)
+        moves: Vec.filled(HASH, 0)
+        queues: [Vec.with_capacity(16384), Vec.with_capacity(16384), Vec.with_capacity(16384), Vec.with_capacity(16384)]
+    }
+}
+
+/// The walled-in part around one shelter. Cells are numbered from 1, the shelter first.
+struct Pocket {
+    /// position in the input, by cell
+    spots: Vec<u32>
+    moves: Vec<Moves>
+    /// distance to the shelter, by cell
+    far: Vec<u16>
+    robot: u64
+}
+
+/// Numbers the cells outwards from the shelter at `s`.
+@overflow(wrap)
+fn flood(d: [u8], s: u64, stride: u64, mut ids: [u16]) -> Pocket {
+    let spots: Vec<u32> = Vec.with_capacity(2048)
+    let far: Vec<u16> = Vec.with_capacity(2048)
+    spots.push(0)
+    far.push(0)
+    spots.push(s.to_u32())
+    far.push(0)
+    ids[s] = 1
+    let step: [u64; 4] = [1, 0 - 1u64, stride, 0 - stride]
+    let robot: u64 = 0
+    let i: u64 = 1
+    while i < spots.len() {
+        let p: u64 = spots[i].to_u64()
+        if d[p] == '@' { robot = i }
+        let next: u16 = far[i] + 1
+        for k in 0..4 {
+            let to: u64 = p + step[k]
+            if d[to] != '#' && ids[to] == 0 {
+                ids[to] = spots.len().to_u16()
+                spots.push(to.to_u32())
+                far.push(next)
+            }
+        }
+        i += 1
+    }
+    aoc.check(spots.len() < 32000)
+    let moves: Vec<Moves> = Vec.with_capacity(spots.len())
+    if robot != 0 {
+        moves.push(Moves { bytes: [0u8; 16] })
+        for c in 1..spots.len() {
+            let m: Moves = Moves { bytes: [0u8; 16] }
+            for k in 0..4 {
+                // a wall means staying
+                let id: u64 = ids[spots[c].to_u64() + step[k]].to_u64()
+                let to: u64 = if id == 0 { c } else { id }
+                m.bytes[k * 2] = to.to_u8()
+                m.bytes[k * 2 + 1] = (to >> 8).to_u8()
+                m.bytes[k * 2 + 8] = far[to].to_u8()
+                m.bytes[k * 2 + 9] = (far[to] >> 8).to_u8()
+            }
+            moves.push(m)
+        }
+    }
+    Pocket { spots: move spots, moves: move moves, far: move far, robot }
+}
+
+/// Product over the regions of the fewest broadcast moves that put every robot on its
+/// shelter at once.
+///
+/// A* over the tuple of positions, always with a bound that drops by at most one per move:
+/// the first time a tuple is taken from the queue is final, and an estimate grows by 0, 1
+/// or 2 per move, so a ring of queues is a complete priority queue.
+@overflow(wrap)
+pub fn part2(d: [u8], n: u64) -> u64 {
+    let ids: Vec<u16> = Vec.filled(d.len(), 0)
+    let z: Scratch = new_scratch()
+    let product: u64 = 1
+    let at: u64 = 0
+    loop {
+        let g: Region = next_region(d, n, mut at)
+        if g.from >= n { break }
+        let pockets: Vec<Pocket> = Vec.with_capacity(16)
+        let i: u64 = g.from
+        while i < g.to {
+            let m: u32 = aoc.mask32(d, i, 'S')
+            while m != 0 {
+                let s: u64 = i + m.trailing_zeros().to_u64()
+                m = m & (m - 1)
+                if s < g.to {
+                    let p: Pocket = flood(d, s, g.stride, mut ids)
+                    if p.robot != 0 { pockets.push(move p) }
+                }
+            }
+            i += 32
+        }
+        let count: u64 = pockets.len()
+        product *= if count == 0 { 0 } else if count == 1 {
+            pockets[0].far[pockets[0].robot].to_u64()
+        } else if count == 2 {
+            two(pockets[0], pockets[1], mut z)
+        } else {
+            many(pockets, g, mut z)
+        }
+    }
+    product
+}
+
+/// Moves the dwords picked by a 4-bit mask to the front.
+const PACK: [u8; 256] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    0, 1, 2, 3, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    4, 5, 6, 7, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    0, 1, 2, 3, 4, 5, 6, 7, 128, 128, 128, 128, 128, 128, 128, 128,
+    8, 9, 10, 11, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    0, 1, 2, 3, 8, 9, 10, 11, 128, 128, 128, 128, 128, 128, 128, 128,
+    4, 5, 6, 7, 8, 9, 10, 11, 128, 128, 128, 128, 128, 128, 128, 128,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 128, 128, 128, 128,
+    12, 13, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    0, 1, 2, 3, 12, 13, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128,
+    4, 5, 6, 7, 12, 13, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128,
+    0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 128, 128, 128, 128,
+    8, 9, 10, 11, 12, 13, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128,
+    0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 128, 128, 128, 128,
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 128, 128, 128, 128,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+
+/// Two robots. The bound is the larger distance to the shelter. A state is
+/// cell of a << 16 | cell of b, with a bit in a bitmap for the finished ones; all four moves
+/// are worked out side by side.
+@overflow(wrap)
+fn two(a: Pocket, b: Pocket, mut z: Scratch) -> u64 {
+    let row: u64 = b.spots.len()
+    let used: u64 = a.spots.len() * row / 32 + 1
+    aoc.check(used < PAIRS / 32)
+    let fa: u64 = a.far[a.robot].to_u64()
+    let fb: u64 = b.far[b.robot].to_u64()
+    let bound: u64 = if fa > fb { fa } else { fb }
+    z.q0[0] = ((a.robot << 16) | b.robot).to_u32()
+    let t0: u64 = 1
+    let t1: u64 = 0
+    let t2: u64 = 0
+    let empty: u64 = 0
+    let solved: bool = false
+    while !solved && empty < 3 {
+        solved = run(a.moves, b.moves, a.far, b.far, row, mut z.done, mut z.q0, mut z.q1, mut z.q2, mut t0, mut t1, mut t2)
+        if solved { break }
+        empty = if t0 == 0 { empty + 1 } else { 0 }
+        // on to the next bound: rotate the queues
+        std.mem.swap(mut z.q0, mut z.q1)
+        std.mem.swap(mut z.q1, mut z.q2)
+        t0 = t1
+        t1 = t2
+        t2 = 0
+        bound += 1
+    }
+    aoc.check(solved)
+    std.slice.fill(mut z.done[0..used], 0)
+    bound
+}
+
+@inline(always)
+@overflow(wrap)
+fn put(v: simd<u8, 16>, mask: u32, mut q: [u32], mut tail: u64) {
+    let packed: simd<u8, 16> = v.swizzle(std.simd.u8x16.load(PACK, (mask & 15).to_u64() * 16))
+    std.simd.u32x4.store_slice(dwords(packed), mut q, tail)
+    tail += mask.popcount().to_u64()
+}
+
+@inline(always)
+fn dwords(v: simd<u8, 16>) -> simd<u32, 4> {
+    let t: [u8; 16] = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.simd.u32x4.load(t, 0)
+}
+
+/// Words 0..3 of a record in the lower, or the upper, half of each dword; words 4..7.
+const TO_LOW: [u8; 16] = [0, 1, 128, 128, 2, 3, 128, 128, 4, 5, 128, 128, 6, 7, 128, 128]
+const TO_HIGH: [u8; 16] = [128, 128, 0, 1, 128, 128, 2, 3, 128, 128, 4, 5, 128, 128, 6, 7]
+const FAR: [u8; 16] = [8, 9, 128, 128, 10, 11, 128, 128, 12, 13, 128, 128, 14, 15, 128, 128]
+
+/// Works off q0, whose states all have the same estimate. True if one of them is solved.
+/// Nothing in here is hard to predict: a state met again just queues no moves.
+@overflow(wrap)
+fn run(first: [Moves], second: [Moves], fa: [u16], fb: [u16], row: u64,
+       mut done: [u32], mut q0: [u32], mut q1: [u32], mut q2: [u32], mut t0: u64, mut t1: u64, mut t2: u64) -> bool {
+    let head: u64 = 0
+    let n0: u64 = t0
+    let n1: u64 = t1
+    let n2: u64 = t2
+    let zero: simd<u32, 4> = std.simd.u32x4.splat(0)
+    let one: simd<u32, 4> = std.simd.u32x4.splat(1)
+    let two: simd<u32, 4> = std.simd.u32x4.splat(2)
+    let low: simd<u8, 16> = std.simd.u8x16.from_array(TO_LOW)
+    let high: simd<u8, 16> = std.simd.u8x16.from_array(TO_HIGH)
+    let after: simd<u8, 16> = std.simd.u8x16.from_array(FAR)
+    let rows: simd<u32, 4> = std.simd.u32x4.splat(row.to_u32())
+    while head < n0 {
+        let s: u64 = q0[head].to_u64()
+        head += 1
+        let ca: u64 = s >> 16
+        let cb: u64 = s & 0xffff
+        let bit: u64 = ca * row + cb
+        let word: u32 = done[bit >> 5]
+        let again: u32 = 0 - ((word >> (bit & 31).to_u32()) & 1)
+        done[bit >> 5] = word | (1u32 << (bit & 31).to_u32())
+        let da: u32 = fa[ca].to_u32()
+        let db: u32 = fb[cb].to_u32()
+        let far: u32 = if da > db { da } else { db }
+        if far == 0 { return true }
+        let ma: simd<u8, 16> = std.simd.u8x16.from_array(first[ca].bytes)
+        let mb: simd<u8, 16> = std.simd.u8x16.from_array(second[cb].bytes)
+        let next: simd<u8, 16> = ma.swizzle(high) | mb.swizzle(low)
+        let grown: simd<u32, 4> = dwords(ma.swizzle(after)).max(dwords(mb.swizzle(after))) - std.simd.u32x4.splat(far - 1)
+        let bits: simd<u32, 4> = dwords(ma.swizzle(low)) * rows + dwords(mb.swizzle(low))
+        let at: simd<u32, 4> = bits >> std.simd.u32x4.splat(5)
+        let words: simd<u32, 4> = std.simd.u32x4.from_array([done[at.lane(0).to_u64()], done[at.lane(1).to_u64()], done[at.lane(2).to_u64()], done[at.lane(3).to_u64()]])
+        let seen: simd<u32, 4> = (words >> (bits & std.simd.u32x4.splat(31))) & one
+        let fresh: u32 = (seen == zero).bitmask() & ~again & 15
+        put(next, (grown == zero).bitmask() & fresh, mut q0, mut n0)
+        put(next, (grown == one).bitmask() & fresh, mut q1, mut n1)
+        put(next, (grown == two).bitmask() & fresh, mut q2, mut n2)
+    }
+    t0 = n0
+    t1 = n1
+    t2 = n2
+    false
+}
+
+/// Bits of a row in the pair sets; the columns are the cells of all robots, each pocket
+/// laid out in its box, all boxes equally wide and on top of each other.
+struct Layout {
+    /// bytes per row of bits, a multiple of 32
+    row: u64
+    width: u64
+    /// column by robot and cell
+    column: Vec<Vec<u32>>
+    /// per move: columns it leads out of, then those where it runs into a wall
+    open: Vec<Vec<u8>>
+    shut: Vec<Vec<u8>>
+}
+
+@inline(always)
+@overflow(wrap)
+fn set_bit(mut s: Vec<u8>, base: u64, bit: u64) {
+    let i: u64 = base + (bit >> 3)
+    s[i] = s[i] | (1u8 << (bit & 7).to_u8())
+}
+
+@overflow(wrap)
+fn lay_out(pockets: Vec<Pocket>, g: Region) -> Layout {
+    let count: u64 = pockets.len()
+    let width: u64 = 0
+    let corner: Vec<[u64; 3]> = Vec.with_capacity(count)
+    for p in pockets {
+        let r0: u64 = 1000000
+        let c0: u64 = 1000000
+        let r1: u64 = 0
+        let c1: u64 = 0
+        for i in 1..p.spots.len() {
+            let r: u64 = (p.spots[i].to_u64() - g.from) / g.stride
+            let c: u64 = (p.spots[i].to_u64() - g.from) % g.stride
+            if r < r0 { r0 = r }
+            if r > r1 { r1 = r }
+            if c < c0 { c0 = c }
+            if c > c1 { c1 = c }
+        }
+        if c1 - c0 + 1 > width { width = c1 - c0 + 1 }
+        corner.push([r0, c0, r1 - r0 + 1])
+    }
+    let column: Vec<Vec<u32>> = Vec.with_capacity(count)
+    let base: u64 = 0
+    for k in 0..count {
+        let cols: Vec<u32> = Vec.with_capacity(pockets[k].spots.len())
+        cols.push(0)
+        for i in 1..pockets[k].spots.len() {
+            let r: u64 = (pockets[k].spots[i].to_u64() - g.from) / g.stride - corner[k][0]
+            let c: u64 = (pockets[k].spots[i].to_u64() - g.from) % g.stride - corner[k][1]
+            cols.push((base + r * width + c).to_u32())
+        }
+        base += corner[k][2] * width
+        column.push(move cols)
+    }
+    let row: u64 = (base + 255) / 256 * 32
+    let open: Vec<Vec<u8>> = Vec.with_capacity(4)
+    let shut: Vec<Vec<u8>> = Vec.with_capacity(4)
+    for m in 0..4 {
+        let o: Vec<u8> = Vec.filled(row, 0)
+        let s: Vec<u8> = Vec.filled(row, 0)
+        for k in 0..count {
+            for i in 1..pockets[k].spots.len() {
+                let c: u64 = column[k][i].to_u64()
+                if pockets[k].moves[i].to(m) == i { set_bit(mut s, 0, c) } else { set_bit(mut o, 0, c) }
+            }
+        }
+        open.push(move o)
+        shut.push(move s)
+    }
+    Layout { row, width, column: move column, open: move open, shut: move shut }
+}
+
+/// 256 bits from bit `sh` of byte `at`.
+@inline(always)
+fn bits(s: [u8], at: u64, sh: u32) -> simd<u32, 8> {
+    (std.simd.u32x8.load(s, at) >> std.simd.u32x8.splat(sh)) | (std.simd.u32x8.load(s, at + 1) << std.simd.u32x8.splat(8 - sh))
+}
+
+const PADDING: u64 = 32
+const SPREAD: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3]
+const SELECT: [u8; 32] = [
+    1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+    1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+]
+
+@inline(always)
+fn expand(bits: u32) -> simd<u8, 32> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(std.simd.u32x8.splat(bits), mut t, 0)
+    let select: simd<u8, 32> = std.simd.u8x32.from_array(SELECT)
+    let v: simd<u8, 32> = std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array(SPREAD)) & select
+    std.simd.u8x32.select(v == select, std.simd.u8x32.splat(255), std.simd.u8x32.splat(0))
+}
+
+/// Fewest moves for robot `i` on every cell paired with every later robot on every cell,
+/// a byte each: rows by cell of i, columns by the layout. Floods backwards from both on
+/// their shelters, one move at a time. A set of pairs is a row of bits per cell of i, and
+/// the move count is kept as bit planes in Gray code, so each step touches one plane.
+/// Stops a little after the pairs the robots start from are reached: what is further away
+/// counts as that far, which is still a valid bound.
+@overflow(wrap)
+fn pair_table(pockets: Vec<Pocket>, l: Layout, i: u64, mut z: Scratch, table: u64) {
+    let cells: u64 = pockets[i].spots.len()
+    let pitch: u64 = l.row + PADDING
+    let size: u64 = cells * pitch + 2 * PADDING
+    aoc.check(size <= SETSIZE)
+    let wanted: Vec<u8> = Vec.filled(l.row, 0)
+    for j in i + 1..pockets.len() {
+        let c: u64 = l.column[j][1].to_u64()
+        set_bit(mut z.reached, PADDING + pitch, c)
+        set_bit(mut z.newest, PADDING + pitch, c)
+        set_bit(mut wanted, 0, l.column[j][pockets[j].robot].to_u64())
+    }
+    // moving up or left in the box shifts towards higher bits: start whole bytes earlier
+    let down: u64 = l.width >> 3
+    let down_bits: u32 = (l.width & 7).to_u32()
+    let up: u64 = (l.width + 7) >> 3
+    let up_bits: u32 = (up * 8 - l.width).to_u32()
+    aoc.check(up < 16)
+    let last: u64 = 254
+    let step: u64 = 1
+    loop {
+        let plane: u64 = step.trailing_zeros() * size
+        let fresh: simd<u32, 8> = std.simd.u32x8.splat(0)
+        for c in 1..cells {
+            let m: Moves = pockets[i].moves[c]
+            // from one PADDING before each row to one after it
+            let r: u64 = m.to(0) * pitch
+            let f: u64 = m.to(1) * pitch
+            let s: u64 = m.to(2) * pitch
+            let u: u64 = m.to(3) * pitch
+            let at: u64 = PADDING + c * pitch
+            let wide: u64 = l.row + 2 * PADDING
+            fresh = fresh | flood_row(z.newest[r..r + wide], z.newest[f..f + wide], z.newest[s..s + wide], z.newest[u..u + wide],
+                l.open[0][0..l.row], l.open[1][0..l.row], l.open[2][0..l.row], l.open[3][0..l.row],
+                l.shut[0][0..l.row], l.shut[1][0..l.row], l.shut[2][0..l.row], l.shut[3][0..l.row],
+                mut z.reached[at..at + l.row], mut z.planes[plane + at..plane + at + l.row], mut z.coming[at..at + l.row],
+                down, down_bits, up, up_bits)
+        }
+        std.mem.swap(mut z.newest, mut z.coming)
+        if step >= last || (fresh == std.simd.u32x8.splat(0)).bitmask() == 0xff { break }
+        step += 1
+        if last == 254 {
+            let at: u64 = PADDING + pockets[i].robot * pitch
+            let missing: bool = false
+            for k in 0..l.row {
+                if wanted[k] & ~z.reached[at + k] != 0 { missing = true }
+            }
+            if !missing {
+                last = step + (step >> 3)
+                if last > 253 { last = 253 }
+            }
+        }
+    }
+    let gray: u64 = step ^ (step >> 1)
+    for c in 1..cells {
+        let k: u64 = 0
+        while k < l.row {
+            let run: simd<u8, 32> = std.simd.u8x32.splat(0)
+            let v: simd<u8, 32> = std.simd.u8x32.splat(0)
+            for e in 0..8 {
+                let p: u64 = 7 - e
+                let flip: u8 = if (gray >> p) & 1 != 0 { 255 } else { 0 }
+                run = run ^ expand(std.bytes.load_u32_le(z.planes, p * size + PADDING + c * pitch + k)) ^ std.simd.u8x32.splat(flip)
+                v = (v + v) - run
+            }
+            std.simd.u8x32.store(v, mut z.tables, table + (c * l.row + k) * 8)
+            k += 4
+        }
+    }
+    std.slice.fill(mut z.reached[0..size], 0)
+    std.slice.fill(mut z.newest[0..size], 0)
+    std.slice.fill(mut z.coming[0..size], 0)
+    // only the planes that some step touched
+    let planes: u64 = 64 - step.leading_zeros()
+    std.slice.fill(mut z.planes[0..planes * size], 0)
+}
+
+/// One row of the flood: the pairs one move away from the newest ones and not reached yet.
+/// r, f, s, u: rows of the cells that moves right, left, down and up lead to, with PADDING
+/// on both sides. The lengths are spelled out so that no access needs a check.
+@inline(always)
+@overflow(wrap)
+fn flood_row(r: [u8], f: [u8], s: [u8], u: [u8], open0: [u8], open1: [u8], open2: [u8], open3: [u8],
+             shut0: [u8], shut1: [u8], shut2: [u8], shut3: [u8], mut reached: [u8], mut plane: [u8], mut coming: [u8],
+             down: u64, down_bits: u32, up: u64, up_bits: u32) -> simd<u32, 8>
+    requires coming.len <= 4096 && down < 16 && up < 16 && r.len == coming.len + 64 && f.len == coming.len + 64
+        && s.len == coming.len + 64 && u.len == coming.len + 64 && open0.len == coming.len && open1.len == coming.len
+        && open2.len == coming.len && open3.len == coming.len && shut0.len == coming.len && shut1.len == coming.len
+        && shut2.len == coming.len && shut3.len == coming.len && reached.len == coming.len && plane.len == coming.len {
+    // every slice ends at a fixed distance from n: one check here, none in the loop
+    let n: u64 = coming.len
+    let right: [u8] = r[32..n + 64]
+    let left: [u8] = f[31..n + 64]
+    let below: [u8] = s[32 + down..n + 48 + down]
+    let below0: [u8] = s[32..n + 64]
+    let above: [u8] = u[32 - up..n + 48 - up]
+    let above0: [u8] = u[32..n + 64]
+    let fresh: simd<u32, 8> = std.simd.u32x8.splat(0)
+    let k: u64 = 0
+    while k + 32 <= n {
+        let v: simd<u32, 8> = (bits(right, k, 1) & std.simd.u32x8.load(open0, k))
+            | (std.simd.u32x8.load(right, k) & std.simd.u32x8.load(shut0, k))
+            | (bits(left, k, 7) & std.simd.u32x8.load(open1, k))
+            | (std.simd.u32x8.load(left, k + 1) & std.simd.u32x8.load(shut1, k))
+            | (bits(below, k, down_bits) & std.simd.u32x8.load(open2, k))
+            | (std.simd.u32x8.load(below0, k) & std.simd.u32x8.load(shut2, k))
+            | (bits(above, k, up_bits) & std.simd.u32x8.load(open3, k))
+            | (std.simd.u32x8.load(above0, k) & std.simd.u32x8.load(shut3, k))
+        let old: simd<u32, 8> = std.simd.u32x8.load(reached, k)
+        let new: simd<u32, 8> = v & ~old
+        std.simd.u32x8.store(std.simd.u32x8.load(plane, k) ^ old, mut plane, k)
+        std.simd.u32x8.store(old | new, mut reached, k)
+        std.simd.u32x8.store(new, mut coming, k)
+        fresh = fresh | new
+        k += 32
+    }
+    fresh
+}
+
+/// Slot of a state in the table of the fewest moves so far (key 0 = free).
+@inline(always)
+@overflow(wrap)
+fn slot(keys: [u64], shift: u64, key: u64) -> u64 {
+    let i: u64 = (key * 0x9E3779B97F4A7C15) >> shift
+    while keys[i] != 0 && keys[i] != key { i = (i + 1) & ((1u64 << (64 - shift)) - 1) }
+    i
+}
+
+/// Four times the slots: everything in it is hashed again.
+@overflow(wrap)
+fn grow(mut z: Scratch, shift: u64) -> u64 {
+    aoc.check(shift >= 44)
+    let keys: Vec<u64> = Vec.filled(HASH, 0)
+    let moves: Vec<u16> = Vec.filled(HASH, 0)
+    for i in 0..1u64 << (64 - shift) {
+        if z.keys[i] != 0 {
+            let s: u64 = slot(keys, shift - 2, z.keys[i])
+            keys[s] = z.keys[i]
+            moves[s] = z.moves[i]
+        }
+    }
+    std.mem.swap(mut z.keys, mut keys)
+    std.mem.swap(mut z.moves, mut moves)
+    shift - 2
+}
+
+@derive(Copy)
+struct Open {
+    state: u64
+    moves: u64
+}
+
+struct Search {
+    count: u64
+    /// bits per robot in a state
+    width: u64
+    /// by robot and cell: its row in the pair tables, and its column
+    place: Vec<[u32; 2]>
+}
+
+/// Worst pair's moves.
+@inline(always)
+@overflow(wrap)
+fn Search.rate(s: Search, tables: [u8], state: u64) -> u64 {
+    let low: u64 = (1u64 << s.width) - 1
+    let row: [u64; 16] = [0u64; 16]
+    let x: u64 = state
+    let worst: u8 = 0
+    for j in 0..s.count {
+        let p: [u32; 2] = s.place[(j << s.width) + (x & low)]
+        x = x >> s.width
+        row[j & 15] = p[0].to_u64()
+        let column: u64 = p[1].to_u64()
+        for i in 0..j & 15 {
+            let v: u8 = tables[row[i & 15] + column]
+            worst = if v > worst { v } else { worst }
+        }
+    }
+    worst.to_u64()
+}
+
+/// Three or more robots. The bound is the exact answer for the worst pair of them.
+@overflow(wrap)
+fn many(pockets: Vec<Pocket>, g: Region, mut z: Scratch) -> u64 {
+    let count: u64 = pockets.len()
+    let most: u64 = 0
+    for p in pockets {
+        if p.spots.len() > most { most = p.spots.len() }
+    }
+    let width: u64 = 64 - (most - 1).leading_zeros()
+    aoc.check(count <= 16 && width * count <= 64)
+    let l: Layout = lay_out(pockets, g)
+    let s: Search = Search { count, width, place: Vec.filled(count << width, [0u32; 2]) }
+    let free: u64 = 0
+    // every cell's four moves, shifted to its place in the state
+    let moved: Vec<[u64; 4]> = Vec.filled(count << width, [0u64; 4])
+    let start: u64 = 0
+    let goal: u64 = 0
+    for i in 0..count {
+        if i + 1 < count {
+            let next: u64 = free + pockets[i].spots.len() * l.row * 8
+            aoc.check(next <= ARENA)
+            pair_table(pockets, l, i, mut z, free)
+            for c in 1..pockets[i].spots.len() { s.place[(i << width) + c][0] = (free + c * l.row * 8).to_u32() }
+            free = next
+        }
+        start = start | (pockets[i].robot << (i * width))
+        goal = goal | (1u64 << (i * width))
+        for c in 1..pockets[i].spots.len() {
+            s.place[(i << width) + c][1] = l.column[i][c]
+            for k in 0..4 { moved[(i << width) + c][k] = pockets[i].moves[c].to(k) << (i * width) }
+        }
+    }
+    // slots: 2^(64 - shift), a quarter of them spare
+    let shift: u64 = 51
+    let left: u64 = 6144
+    std.slice.fill(mut z.keys[0..1u64 << (64 - shift)], 0)
+    for q in 0..4 { z.queues[q].clear() }
+    let bound: u64 = s.rate(z.tables, start)
+    z.queues[bound & 3].push(Open { state: start, moves: 0 })
+    let k: u64 = slot(z.keys, shift, start)
+    z.keys[k] = start
+    z.moves[k] = 0
+    let head: u64 = 0
+    let empty: u64 = 0
+    let low: u64 = (1u64 << width) - 1
+    while empty < 4 {
+        if head >= z.queues[bound & 3].len() {
+            empty = if head == 0 { empty + 1 } else { 0 }
+            z.queues[bound & 3].clear()
+            head = 0
+            bound += 1
+            continue
+        }
+        let o: Open = z.queues[bound & 3][head]
+        head += 1
+        // reached more cheaply since?
+        if z.moves[slot(z.keys, shift, o.state)].to_u64() < o.moves { continue }
+        if o.state == goal { return o.moves }
+        let next: [u64; 4] = [0u64; 4]
+        let x: u64 = o.state
+        for i in 0..count {
+            let m: [u64; 4] = moved[(i << width) + (x & low)]
+            for e in 0..4 { next[e] += m[e] }
+            x = x >> width
+        }
+        let made: u64 = o.moves + 1
+        for e in 0..4 {
+            let at: u64 = slot(z.keys, shift, next[e])
+            if z.keys[at] == 0 {
+                left -= 1
+                if left == 0 {
+                    shift = grow(mut z, shift)
+                    left = (1u64 << (64 - shift)) / 2
+                    at = slot(z.keys, shift, next[e])
+                }
+            } else if z.moves[at].to_u64() <= made { continue }
+            z.keys[at] = next[e]
+            z.moves[at] = made.to_u16()
+            let far: u64 = s.rate(z.tables, next[e])
+            // some pair can never finish from there
+            if far == 255 { continue }
+            z.queues[(made + far) & 3].push(Open { state: next[e], moves: made })
+        }
+    }
+    aoc.check(false)
+    0
+}
+
+namespace day10.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => out.push_u64(day10.part1(mut d, n)) }?
+}
+
+namespace day10.part2
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run_small(std.perf.now_ns()) { d, n, out => out.push_u64(day10.part2(d, n)) }?
+}
