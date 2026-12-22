@@ -1,162 +1,100 @@
 # Advent of Code 2026 - Day 4, Part 2
-# x86-64 Linux, raw syscalls, no libc.
-# Join all lines into one string, then find the smallest period p such that
-# every residue class mod p holds at most one known symbol ('?' matches anything).
-
-.intel_syntax noprefix
-.globl _start
-
-.equ SYS_READ,  0
-.equ SYS_WRITE, 1
-.equ SYS_OPEN,  2
-.equ SYS_CLOSE, 3
-.equ SYS_EXIT,  60
-
-.equ BUFSZ, 1 << 20          # max input size
-
-.section .bss
-.lcomm buf,    BUFSZ
-.lcomm seen,   BUFSZ          # first known symbol per residue
-.lcomm outbuf, 32
+# All lines joined into one string: the smallest period consistent with its known
+# symbols. Compare the string with itself p further on, 32 symbols at a time; almost
+# every wrong p dies in the first block or two. A p that survives is then checked at
+# every multiple.
+.include "lib.inc"
 
 .section .rodata
-msg_usage: .ascii "usage: part2 <input-file>\n"
-.equ msg_usage_len, . - msg_usage
-msg_open:  .ascii "error: cannot open input\n"
-.equ msg_open_len, . - msg_open
+.balign 32
+newline: .fill 32, 1, 10
+unknown: .fill 32, 1, '?'
 
-.section .text
-_start:
-    cmp qword ptr [rsp], 2           # argc
-    jb  usage
-    mov rdi, [rsp + 16]              # argv[1]
-
-    # fd = open(path, O_RDONLY)
-    mov eax, SYS_OPEN
-    xor esi, esi
-    xor edx, edx
-    syscall
-    test rax, rax
-    js  open_failed
-    mov rbx, rax                     # rbx = fd
-
-    # read whole file into buf; rbp = bytes read
-    xor ebp, ebp
-read_loop:
-    mov rdx, BUFSZ
-    sub rdx, rbp
-    jz  read_done
-    mov eax, SYS_READ
-    mov rdi, rbx
-    lea rsi, [rip + buf]
-    add rsi, rbp
-    syscall
-    test rax, rax
-    jle read_done
-    add rbp, rax
-    jmp read_loop
-read_done:
-    mov eax, SYS_CLOSE
-    mov rdi, rbx
-    syscall
-
-    # ---- drop line breaks, compacting buf in place; r12 = length ----
-    lea rsi, [rip + buf]
-    lea r8,  [rsi + rbp]             # end of data
-    mov rbx, rsi                     # rbx = string start
-    mov rdi, rsi                     # write cursor
-compact:
-    cmp rsi, r8
-    jae compact_done
-    mov al, [rsi]
-    inc rsi
-    cmp al, 10
-    je  compact
-    cmp al, 13
-    je  compact
-    mov [rdi], al
-    inc rdi
-    jmp compact
-compact_done:
-    mov r12, rdi
-    sub r12, rbx                     # r12 = n
-    lea r14, [rip + seen]
-
-    mov r13d, 1                      # r13 = p
-try_period:
-    cmp r13, r12
-    jae found                        # p >= n always works
-    # seen[0..p) = 0
-    mov rdi, r14
-    mov rcx, r13
-    xor eax, eax
-    rep stosb
-    xor ecx, ecx                     # k
-    xor edx, edx                     # r = k mod p
-scan:
-    cmp rcx, r12
-    jae found
-    mov al, [rbx + rcx]
-    cmp al, '?'
-    je  next_k
-    mov sil, [r14 + rdx]
-    test sil, sil
-    jnz have_seen
-    mov [r14 + rdx], al
-    jmp next_k
-have_seen:
-    cmp sil, al
-    jne bad_period
-next_k:
-    inc rcx
-    inc rdx
-    cmp rdx, r13
-    jne scan
-    xor edx, edx
-    jmp scan
-bad_period:
-    inc r13
-    jmp try_period
-found:
-    test r12, r12
-    jnz 1f
-    xor r13d, r13d                   # empty input
-1:  mov r15, r13
-
-done:
-    # ---- print r15 in decimal ----
-    mov rax, r15
-    lea rsi, [rip + outbuf + 31]
-    mov byte ptr [rsi], 10           # '\n'
-    mov ecx, 10
-3:  xor edx, edx
-    div rcx
-    add dl, '0'
-    dec rsi
-    mov [rsi], dl
-    test rax, rax
-    jnz 3b
-    lea rdx, [rip + outbuf + 32]
+BEGIN
+    cmp byte ptr [rsi + rbp - 1], 10
+    je  1f
+    mov byte ptr [rsi + rbp], 10
+    inc rbp
+1:  vmovdqa ymm8, [rip + newline]
+    vmovdqa ymm9, [rip + unknown]
+    # ---- join lines in place; writing starts 64 bytes early so that 8-byte
+    #      copies never reach text that is still to be read ----
+    mov rdi, rsi                     # block
+    add rbp, rsi                     # end
+    lea r8, [rsi - 64]               # write cursor
+    mov r12, r8                      # string start
+.balign 32
+block:
+    vpcmpeqb ymm0, ymm8, [rdi]
+    vpcmpeqb ymm1, ymm8, [rdi + 32]
+    vpmovmskb ebx, ymm0
+    vpmovmskb eax, ymm1
+    shl rax, 32
+    or  rbx, rax
+    jz  block_next
+line:
+    tzcnt rcx, rbx
+    add rcx, rdi                     # newline
+    mov rdx, rcx
     sub rdx, rsi                     # length
-    mov eax, SYS_WRITE
-    mov edi, 1
-    syscall
+    mov rax, [rsi]
+    mov [r8], rax
+    cmp rdx, 8
+    ja  long_line
+line_done:
+    add r8, rdx
+    lea rsi, [rcx + 1]
+    blsr rbx, rbx
+    jnz line
+block_next:
+    add rdi, 64
+    cmp rdi, rbp
+    jb  block
 
-    xor edi, edi
-    jmp exit
+    # ---- r13 = length; pad with unknowns ----
+    mov r13, r8
+    sub r13, r12
+    xor eax, eax
+    test r13, r13
+    jz  print_u64
+    vmovdqu [r8], ymm9
+    vmovdqu [r8 + 32], ymm9
+    xor r14d, r14d                   # p
+.balign 32
+next_period:
+    inc r14
+    mov r15, r14                     # multiple of p
+multiple:
+    lea rsi, [r12 + r15]
+    cmp rsi, r8
+    jae found
+    mov rdi, r12
+.balign 16
+compare:
+    vmovdqu ymm0, [rdi]
+    vmovdqu ymm1, [rsi]
+    vpcmpeqb ymm2, ymm0, ymm1
+    vpminub ymm0, ymm0, ymm1         # '?' sorts below every letter
+    vpcmpeqb ymm0, ymm0, ymm9
+    vpor ymm0, ymm0, ymm2
+    vpmovmskb eax, ymm0
+    cmp eax, -1
+    jne next_period
+    add rdi, 32
+    add rsi, 32
+    cmp rsi, r8
+    jb  compare
+    add r15, r14
+    jmp multiple
+found:
+    mov rax, r14
+    jmp print_u64
 
-usage:
-    lea rsi, [rip + msg_usage]
-    mov edx, msg_usage_len
-    jmp die
-open_failed:
-    lea rsi, [rip + msg_open]
-    mov edx, msg_open_len
-die:
-    mov eax, SYS_WRITE
-    mov edi, 2
-    syscall
-    mov edi, 1
-exit:
-    mov eax, SYS_EXIT
-    syscall
+long_line:
+    mov r9d, 8
+1:  mov rax, [rsi + r9]
+    mov [r8 + r9], rax
+    add r9, 8
+    cmp r9, rdx
+    jb  1b
+    jmp line_done

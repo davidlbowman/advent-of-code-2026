@@ -1,156 +1,142 @@
 # Advent of Code 2026 - Day 4, Part 1
-# x86-64 Linux, raw syscalls, no libc.
-# For each line, find the smallest period p such that every pair of known
-# symbols p apart (any multiple) agrees ('?' matches anything). Sum the periods.
-
-.intel_syntax noprefix
-.globl _start
-
-.equ SYS_READ,  0
-.equ SYS_WRITE, 1
-.equ SYS_OPEN,  2
-.equ SYS_CLOSE, 3
-.equ SYS_EXIT,  60
-
-.equ BUFSZ, 1 << 20          # max input size
-
-.section .bss
-.lcomm buf,    BUFSZ
-.lcomm outbuf, 32
+# For each line, the smallest period consistent with its known symbols ('?' is
+# anything). Collect the set of distances at which two known symbols disagree; p is
+# a period when no multiple of p is in that set. Lines of up to 8 symbols test all
+# seven distances at once and look the answer up in a 128-entry table.
+.include "lib.inc"
 
 .section .rodata
-msg_usage: .ascii "usage: part1 <input-file>\n"
-.equ msg_usage_len, . - msg_usage
-msg_open:  .ascii "error: cannot open input\n"
-.equ msg_open_len, . - msg_open
+.balign 32
+shifts1: .byte 1, 2, 3, 4, 5, 6, 7, -1
+         .byte 2, 3, 4, 5, 6, 7, -1, -1
+         .byte 3, 4, 5, 6, 7, -1, -1, -1
+         .byte 4, 5, 6, 7, -1, -1, -1, -1
+shifts2: .byte 5, 6, 7, -1, -1, -1, -1, -1
+         .byte 6, 7, -1, -1, -1, -1, -1, -1
+         .byte 7, -1, -1, -1, -1, -1, -1, -1
+         .fill 8, 1, -1
+newline: .fill 32, 1, 10
+unknown: .fill 32, 1, '?'
+# period[set]: bit d - 1 of the index = "distance d disagrees"
+period:
+.set D, 0
+.rept 128
+  .set P, 8
+  .irp m, 0x4007, 0x2006, 0x1005, 0x0804, 0x2403, 0x2a02, 0x7f01   # multiples, p
+    .if (D & (\m >> 8)) == 0
+      .set P, \m & 15
+    .endif
+  .endr
+  .byte P
+  .set D, D + 1
+.endr
 
-.section .text
-_start:
-    cmp qword ptr [rsp], 2           # argc
-    jb  usage
-    mov rdi, [rsp + 16]              # argv[1]
-
-    # fd = open(path, O_RDONLY)
-    mov eax, SYS_OPEN
-    xor esi, esi
-    xor edx, edx
-    syscall
-    test rax, rax
-    js  open_failed
-    mov rbx, rax                     # rbx = fd
-
-    # read whole file into buf; rbp = bytes read
-    xor ebp, ebp
-read_loop:
-    mov rdx, BUFSZ
-    sub rdx, rbp
-    jz  read_done
-    mov eax, SYS_READ
-    mov rdi, rbx
-    lea rsi, [rip + buf]
-    add rsi, rbp
-    syscall
-    test rax, rax
-    jle read_done
-    add rbp, rax
-    jmp read_loop
-read_done:
-    mov eax, SYS_CLOSE
-    mov rdi, rbx
-    syscall
-
-    # ---- per line ----
-    lea rsi, [rip + buf]             # rsi = cursor
-    lea r8,  [rsi + rbp]             # r8  = end of data
-    xor r15d, r15d                   # r15 = total
-line:
-    cmp rsi, r8
-    jae done
-    mov rbx, rsi                     # rbx = line start
-find_eol:
-    cmp rsi, r8
-    jae have_line
-    mov al, [rsi]
-    cmp al, 10
-    je  have_line
-    cmp al, 13
-    je  have_line
-    inc rsi
-    jmp find_eol
-have_line:
-    mov r12, rsi
-    sub r12, rbx                     # r12 = n
-    inc rsi                          # skip line terminator
-    test r12, r12
-    jz  line                         # blank line
-
-    mov r13d, 1                      # r13 = p
-try_period:
-    cmp r13, r12
-    jae found                        # p == n always works
-    xor ecx, ecx                     # i
-outer:
-    cmp rcx, r12
-    jae found
-    mov al, [rbx + rcx]
-    cmp al, '?'
-    je  next_i
-    lea rdx, [rcx + r13]             # j = i + p
-inner:
-    cmp rdx, r12
-    jae next_i
-    mov dil, [rbx + rdx]
-    cmp dil, '?'
-    je  next_j
-    cmp dil, al
-    jne bad_period
-next_j:
-    add rdx, r13
-    jmp inner
-next_i:
-    inc rcx
-    jmp outer
-bad_period:
-    inc r13
-    jmp try_period
-found:
-    add r15, r13
-    jmp line
-
+BEGIN
+    cmp byte ptr [rsi + rbp - 1], 10
+    je  1f
+    mov byte ptr [rsi + rbp], 10     # make sure the last line ends
+    inc rbp
+1:  vmovdqa ymm8, [rip + newline]
+    vmovdqa ymm9, [rip + unknown]
+    vmovdqa ymm10, [rip + shifts1]
+    vmovdqa ymm11, [rip + shifts2]
+    vpxor xmm12, xmm12, xmm12
+    vpcmpeqd ymm13, ymm13, ymm13
+    lea r9, [rip + period]
+    mov rdi, rsi                     # rdi = buffer
+    add rbp, rsi                     # rbp = end
+    xor r15d, r15d                   # total
+.balign 32
+block:                               # newlines of the next 64 bytes in rbx
+    vpcmpeqb ymm0, ymm8, [rdi]
+    vpcmpeqb ymm1, ymm8, [rdi + 32]
+    vpmovmskb ebx, ymm0
+    vpmovmskb eax, ymm1
+    shl rax, 32
+    or  rbx, rax
+    jz  block_next
+line:                                # rsi = line start
+    tzcnt rcx, rbx
+    add rcx, rdi                     # rcx = its newline
+    mov edx, ecx
+    sub edx, esi                     # length
+    lea r8d, [rdx - 1]
+    cmp r8d, 7
+    ja  odd_line                     # 0, or more than 8
+    vmovq xmm0, qword ptr [rsi]
+    shl edx, 3
+    vpcmpeqb xmm1, xmm0, xmm9
+    vpandn xmm0, xmm1, xmm0          # unknown = 0
+    vmovq rax, xmm0
+    bzhi rax, rax, rdx               # past the end = 0 too
+    vmovq xmm0, rax
+    vpbroadcastq ymm0, xmm0
+    vpshufb ymm1, ymm0, ymm10        # symbols 1-4 further on
+    vpshufb ymm2, ymm0, ymm11        # 5-7 further on
+    vpminub ymm3, ymm0, ymm1
+    vpminub ymm4, ymm0, ymm2
+    vpcmpeqb ymm3, ymm3, ymm12       # either unknown
+    vpcmpeqb ymm4, ymm4, ymm12
+    vpcmpeqb ymm1, ymm1, ymm0        # or equal
+    vpcmpeqb ymm2, ymm2, ymm0
+    vpor ymm1, ymm1, ymm3
+    vpor ymm2, ymm2, ymm4
+    vpcmpeqq ymm1, ymm1, ymm13
+    vpcmpeqq ymm2, ymm2, ymm13
+    vmovmskpd eax, ymm1
+    vmovmskpd edx, ymm2
+    shl edx, 4
+    or  eax, edx
+    xor eax, 0xff                    # distances that disagree (bit 7 never set)
+    movzx eax, byte ptr [r9 + rax]
+    add r15, rax
+line_done:
+    lea rsi, [rcx + 1]
+    blsr rbx, rbx
+    jnz line
+block_next:
+    add rdi, 64
+    cmp rdi, rbp
+    jb  block_check
+    jmp done
+block_check:
+    jmp block
 done:
-    # ---- print r15 in decimal ----
     mov rax, r15
-    lea rsi, [rip + outbuf + 31]
-    mov byte ptr [rsi], 10           # '\n'
-    mov ecx, 10
-3:  xor edx, edx
-    div rcx
-    add dl, '0'
-    dec rsi
-    mov [rsi], dl
-    test rax, rax
-    jnz 3b
-    lea rdx, [rip + outbuf + 32]
-    sub rdx, rsi                     # length
-    mov eax, SYS_WRITE
-    mov edi, 1
-    syscall
+    jmp print_u64
 
-    xor edi, edi
-    jmp exit
-
-usage:
-    lea rsi, [rip + msg_usage]
-    mov edx, msg_usage_len
-    jmp die
-open_failed:
-    lea rsi, [rip + msg_open]
-    mov edx, msg_open_len
-die:
-    mov eax, SYS_WRITE
-    mov edi, 2
-    syscall
-    mov edi, 1
-exit:
-    mov eax, SYS_EXIT
-    syscall
+odd_line:                            # rsi = start, edx = length
+    cmp rcx, rbp
+    jae done
+    test edx, edx
+    jz  line_done
+    mov r10d, 1                      # p
+try:
+    cmp r10d, edx
+    jae found
+    mov r11d, r10d                   # a multiple of p
+multiple:
+    lea r12, [rsi + r11]             # compare line[i] with line[i + multiple]
+    mov r13, rsi
+pair:
+    mov al, [r13]
+    cmp al, '?'
+    je  1f
+    mov r14b, [r12]
+    cmp r14b, '?'
+    je  1f
+    cmp al, r14b
+    jne try_next
+1:  inc r13
+    inc r12
+    cmp r12, rcx
+    jb  pair
+    add r11d, r10d
+    cmp r11d, edx
+    jb  multiple
+found:
+    add r15, r10
+    jmp line_done
+try_next:
+    inc r10d
+    jmp try
