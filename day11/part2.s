@@ -1,355 +1,351 @@
-# Advent of Code 2026 - Day 11, Part 2
-# x86-64 Linux, raw syscalls, no libc.
-# Count the inputs that the accumulator program maps to 2026. Walk the
-# program backwards, carrying the set of accumulator values that still
-# reach 2026 as a sorted list of disjoint intervals. For each instruction
-# the new set is (preimage of the set, restricted to where the condition
-# holds) united with (the set, restricted to where it fails). Both halves
-# come out sorted, so a merge with coalescing keeps the list canonical.
+# Advent of Code 2026 - Day 11, Part 2: how many starting values end at 2026.
+# Working back from 2026, the set of values that still reach it is a sorted list of
+# intervals, but it grows to 65,000 of them. Working forward, the number line is cut
+# into pieces that each move rigidly, and those also multiply. So meet in the middle:
+# always advance the shorter list, then count how much of each forward piece lands in
+# the backward set. Both lists stay at a few hundred entries.
+#
+# Under a condition such as acc < Y, the new backward set is one part entirely below Y
+# and one entirely above it, each already in order, so a step is two copies.
+.include "day11/program.inc"
 
-.intel_syntax noprefix
-.globl _start
+.equ MAXV, 1 << 16                   # intervals per list
+.equ WIDE,  1 << 60                   # stands in for infinity
+.equ BIAS, 0                         # forward pieces cost 2^BIAS times as much
 
-.equ SYS_READ,  0
-.equ SYS_WRITE, 1
-.equ SYS_OPEN,  2
-.equ SYS_CLOSE, 3
-.equ SYS_EXIT,  60
+# instruction: +0 X, +8 Y, +16 kind (0 add, 1 subtract), +20 condition
+.bss
+.balign 64
+prog:   .skip MAXI * 32
+.balign 4096
+pieces: .skip MAXV * 16              # forward: where each piece is now
+.balign 4096
+        .skip 16
+setA:   .skip MAXV * 16              # backward: current set
+.balign 4096
+        .skip 16
+setB:   .skip MAXV * 16
 
-.equ BUFSZ, 1 << 20
-.equ TARGET, 2026
-.equ MAXI,   1 << 21                # intervals per buffer
-.equ MAXP,   1 << 16                # instructions
-
-.section .bss
-.lcomm buf,    BUFSZ
-.lcomm outbuf, 32
-.lcomm prog,   MAXP * 32             # type (0 add, 1 sub), X, cond (0, '<', '>'), Y
-.lcomm tbuf0,  MAXI * 16
-.lcomm tbuf1,  MAXI * 16
-.lcomm rbuf,   MAXI * 16
-.lcomm nbuf,   MAXI * 16
-.lcomm rcnt,   8
-.lcomm ncnt,   8
-
-.section .rodata
-msg_usage: .ascii "usage: part2 <input-file>\n"
-.equ msg_usage_len, . - msg_usage
-msg_open:  .ascii "error: cannot open input\n"
-.equ msg_open_len, . - msg_open
-msg_big:   .ascii "error: too many intervals\n"
-.equ msg_big_len, . - msg_big
-
-.section .text
-_start:
-    cmp qword ptr [rsp], 2           # argc
-    jb  usage
-    mov rdi, [rsp + 16]              # argv[1]
-
-    mov eax, SYS_OPEN
-    xor esi, esi
-    xor edx, edx
-    syscall
-    test rax, rax
-    js  open_failed
-    mov rbx, rax                     # rbx = fd
-
-    xor ebp, ebp                     # rbp = bytes read
-read_loop:
-    mov rdx, BUFSZ
-    sub rdx, rbp
-    jz  read_done
-    mov eax, SYS_READ
-    mov rdi, rbx
-    lea rsi, [rip + buf]
-    add rsi, rbp
-    syscall
-    test rax, rax
-    jle read_done
-    add rbp, rax
-    jmp read_loop
-read_done:
-    mov eax, SYS_CLOSE
-    mov rdi, rbx
-    syscall
-
-    lea rsi, [rip + buf]             # rsi = cursor
-    lea r15, [rsi + rbp]             # r15 = end
-    lea rbx, [rip + prog]            # rbx = next instruction slot
-    xor r13d, r13d                   # r13 = instruction count
-
+BEGIN
+    lea rbp, [rsi + rbp]
+    lea rbx, [rip + prog]
+    mov r15, rbx                     # r15 = first instruction not yet applied
+    lea r14, [rbx + MAXI * 32]
 line:
-    cmp rsi, r15
+    cmp rsi, rbp
     jae parsed
-    cmp byte ptr [rsi], 10
-    jne 1f
-    inc rsi
-    jmp line
-1:  cmp r13, MAXP
+    cmp rbx, r14
     jae too_big
-    mov rdi, rsi                     # rdi = end of line
-2:  cmp rdi, r15
-    jae 3f
-    cmp byte ptr [rdi], 10
-    je  3f
-    inc rdi
-    jmp 2b
-3:  xor eax, eax
-    cmp byte ptr [rsi + 6], 'a'
-    setne al
-    mov [rbx], rax                   # type
-    add rsi, 6
-    call parse_num
-    mov [rbx + 8], rax               # X
-    mov qword ptr [rbx + 16], 0
-4:  cmp rsi, rdi
-    jae 5f
-    movzx eax, byte ptr [rsi]
-    inc rsi
-    cmp al, '<'
-    je  6f
-    cmp al, '>'
-    jne 4b
-6:  mov [rbx + 16], rax              # cond
-    call parse_num
-    mov [rbx + 24], rax              # Y
-5:  add rbx, 32
-    inc r13
-    mov rsi, rdi
+    INSTRUCTION
+    mov [rbx], r12
+    mov [rbx + 8], r13
+    mov [rbx + 16], r8d
+    mov [rbx + 20], r9d
+    add rbx, 32
     jmp line
 
-parsed:
-    lea r15, [rip + prog]
-    lea r8, [rip + tbuf0]            # r8 = current set, rbx = its size
-    lea r9, [rip + tbuf1]            # r9 = spare buffer
-    mov qword ptr [r8], TARGET
-    mov qword ptr [r8 + 8], TARGET
-    mov ebx, 1
+parsed:                              # rbx = one past the last instruction not applied
+    lea r14, [rip + pieces]
+    mov rax, -WIDE
+    mov [r14], rax
+    neg rax
+    mov [r14 + 8], rax
+    mov r13d, 1                      # pieces
+    lea r12, [rip + setA]
+    mov qword ptr [r12], 2026
+    mov qword ptr [r12 + 8], 2026
+    mov ebp, 1                       # intervals
+    lea r11, [rip + setB]
 
 step:
-    dec r13
-    js  count
+    cmp r15, rbx
+    jae meet
+    cmp r13d, MAXV / 2
+    jae too_big
+    cmp ebp, MAXV - 2
+    jae too_big
+    mov eax, r13d
+    shl eax, BIAS
+    cmp eax, ebp
+    ja  backward
+
+    # ---- forward: move the pieces that meet the condition, split one that straddles ----
+    mov r8, [r15]                    # X
+    mov r9, [r15 + 8]                # Y
+    mov r10d, [r15 + 16]
+    mov eax, [r15 + 20]
+    add r15, 32
+    neg r10                          # -1 to negate, 0 not to
+    sub r8, r10                      # x -> (x ^ r10) + r8
+    # moved: values in [rcx, rdx]
+    mov rcx, -2 * WIDE
+    mov rdx, 2 * WIDE
+    lea rdi, [r9 - 1]
+    cmp eax, '<'
+    cmove rdx, rdi
+    lea rdi, [r9 + 1]
+    cmp eax, '>'
+    cmove rcx, rdi
+    mov esi, r13d                    # pieces before this step
+    mov rdi, r14
+forward_piece:
+    mov rax, [rdi]
+    mov r9, [rdi + 8]
+    cmp rax, rcx
+    jge 1f
+    cmp r9, rcx
+    jl  piece_next                   # untouched
+    mov r9, r13                      # straddles the lower end: keep [lo, rcx - 1]
+    shl r9, 4
+    inc r13d
+    mov [r14 + r9], rax
+    lea rax, [rcx - 1]
+    mov [r14 + r9 + 8], rax
+    mov rax, rcx
+    mov r9, [rdi + 8]
+1:  cmp r9, rdx
+    jle 2f
+    cmp rax, rdx
+    jg  piece_next
+    push rax                         # straddles the upper end: keep [rdx + 1, hi]
     mov rax, r13
-    shl rax, 5
-    add rax, r15
-    mov rbp, [rax]                   # type
-    mov r10, [rax + 8]               # X
-    mov r11, [rax + 16]              # cond
-    mov r14, [rax + 24]              # Y
-
-    # ---- R: preimages where the condition holds, ascending ----
-    lea rdi, [rip + rbuf]
-    xor ecx, ecx                     # rcx = R count
-    xor esi, esi                     # rsi = k
-r_loop:
-    cmp rsi, rbx
-    jae r_done
-    test rbp, rbp
-    jnz 7f
-    mov rax, rsi                     # add: [a - X, b - X], same order
     shl rax, 4
-    mov rdx, [r8 + rax + 8]
-    mov rax, [r8 + rax]
-    sub rax, r10
-    sub rdx, r10
-    jmp 8f
-7:  mov rax, rbx                     # sub: [X - b, X - a], reversed order
-    sub rax, rsi
-    dec rax
-    shl rax, 4
-    mov rdx, r10
-    sub rdx, [r8 + rax]              # hi = X - a
-    mov r12, r10
-    sub r12, [r8 + rax + 8]          # lo = X - b
-    mov rax, r12
-8:  cmp r11, '<'
-    jne 9f
-    lea r12, [r14 - 1]
-    cmp rdx, r12
-    cmovg rdx, r12
-    jmp 10f
-9:  cmp r11, '>'
-    jne 10f
-    lea r12, [r14 + 1]
-    cmp rax, r12
-    cmovl rax, r12
-10: cmp rax, rdx
-    jg  11f
-    cmp rcx, MAXI
-    jae too_big
-    mov r12, rcx
-    shl r12, 4
-    mov [rdi + r12], rax
-    mov [rdi + r12 + 8], rdx
-    inc rcx
-11: inc rsi
-    jmp r_loop
-r_done:
-    mov [rip + rcnt], rcx
-
-    # ---- N: the set where the condition fails ----
-    lea rdi, [rip + nbuf]
-    xor ecx, ecx
-    test r11, r11
-    jz  n_done
-    xor esi, esi
-n_loop:
-    cmp rsi, rbx
-    jae n_done
-    mov rax, rsi
-    shl rax, 4
-    mov rdx, [r8 + rax + 8]
-    mov rax, [r8 + rax]
-    cmp r11, '<'
-    jne 12f
-    cmp rax, r14                     # fails '<': acc >= Y
-    cmovl rax, r14
-    jmp 13f
-12: cmp rdx, r14                     # fails '>': acc <= Y
-    cmovg rdx, r14
-13: cmp rax, rdx
-    jg  14f
-    mov r12, rcx
-    shl r12, 4
-    mov [rdi + r12], rax
-    mov [rdi + r12 + 8], rdx
-    inc rcx
-14: inc rsi
-    jmp n_loop
-n_done:
-    mov [rip + ncnt], rcx
-
-    # ---- merge R and N into r9, coalescing ----
-    lea rsi, [rip + rbuf]
-    lea rdi, [rip + nbuf]
-    mov r10, [rip + rcnt]
-    shl r10, 4
-    add r10, rsi                     # R end
-    shl rcx, 4
-    add rcx, rdi                     # N end
-    xor ebx, ebx                     # output count
-m_loop:
-    cmp rsi, r10
-    jae 15f
-    cmp rdi, rcx
-    jae 16f
-    mov rax, [rsi]
-    cmp rax, [rdi]
-    jg  17f
-16: mov rax, [rsi]                   # take from R
-    mov rdx, [rsi + 8]
-    add rsi, 16
-    jmp 18f
-15: cmp rdi, rcx
-    jae m_done
-17: mov rax, [rdi]                   # take from N
-    mov rdx, [rdi + 8]
+    inc r13d
+    mov [r14 + rax + 8], r9
+    lea r9, [rdx + 1]
+    mov [r14 + rax], r9
+    pop rax
+    mov r9, rdx
+2:  xor rax, r10
+    xor r9, r10
+    add rax, r8
+    add r9, r8
+    cmp rax, r9                      # negating swaps the ends
+    mov r11, rax
+    cmovg rax, r9
+    cmovg r9, r11
+    mov [rdi], rax
+    mov [rdi + 8], r9
+piece_next:
     add rdi, 16
-18: test rbx, rbx
-    jz  19f
-    mov r12, rbx
-    shl r12, 4
-    mov r11, [r9 + r12 - 8]          # last hi
-    inc r11
-    cmp rax, r11
-    jg  19f
-    cmp rdx, [r9 + r12 - 8]
-    jle m_loop
-    mov [r9 + r12 - 8], rdx
-    jmp m_loop
-19: cmp rbx, MAXI
-    jae too_big
-    mov r12, rbx
-    shl r12, 4
-    mov [r9 + r12], rax
-    mov [r9 + r12 + 8], rdx
-    inc rbx
-    jmp m_loop
-m_done:
-    xchg r8, r9
+    dec esi
+    jnz forward_piece
+    lea r11, [rip + setA]            # restore the spare set
+    cmp r11, r12
+    lea rax, [rip + setB]
+    cmove r11, rax
     jmp step
 
-count:
-    xor eax, eax                     # sum of interval lengths
-    xor ecx, ecx
-20: cmp rcx, rbx
-    jae print
-    mov rdx, rcx
+    # ---- backward: r12 / ebp = set, r11 = spare ----
+    # Preimages of [a, b]: [a - X, b - X], or [X - b, X - a] taken in reverse order.
+backward:
+    sub rbx, 32
+    mov r8, [rbx]                    # X
+    mov r9, [rbx + 8]                # Y
+    mov ecx, [rbx + 16]
+    mov eax, [rbx + 20]
+    mov edx, ebp
     shl rdx, 4
-    add rax, [r8 + rdx + 8]
-    sub rax, [r8 + rdx]
-    inc rax
-    inc rcx
-    jmp 20b
+    add rdx, r12                     # set end
+    mov rdi, r11                     # output
+    test ecx, ecx
+    jnz 3f
+    neg r8
+    mov r10, r12                     # first interval in preimage order
+    mov esi, 16                      # step
+    jmp 4f
+3:  inc r8                           # X - v = ~v + X + 1
+    lea r10, [rdx - 16]
+    mov rsi, -16
+4:  neg rcx                          # xor mask
+    vmovq xmm2, r8
+    vpunpcklqdq xmm2, xmm2, xmm2
+    vmovq xmm3, rcx
+    vpunpcklqdq xmm3, xmm3, xmm3
+    cmp eax, '<'
+    je  below
+    cmp eax, '>'
+    je  above
 
-# parse a signed integer at or after rsi (skips non-number text) -> rax
-parse_num:
-    xor ecx, ecx                     # sign flag
-9:  movzx eax, byte ptr [rsi]
-    cmp al, '-'
-    jne 10f
-    movzx edx, byte ptr [rsi + 1]
-    sub edx, '0'
-    cmp edx, 9
-    ja  11f
-    mov ecx, 1
-    inc rsi
-    jmp 12f
-10: sub eax, '0'
-    cmp eax, 9
-    jbe 12f
-11: inc rsi
-    jmp 9b
-12: xor eax, eax
-13: movzx edx, byte ptr [rsi]
-    sub edx, '0'
-    cmp edx, 9
-    ja  14f
-    imul rax, rax, 10
+    mov eax, ebp                     # unconditional: everything moves
+5:  vmovdqu xmm0, [r10]
+    vpxor xmm0, xmm0, xmm3
+    vpaddq xmm0, xmm0, xmm2
+    test ecx, ecx
+    jz  6f
+    vpshufd xmm0, xmm0, 0x4e
+6:  vmovdqu [rdi], xmm0
+    add r10, rsi
+    add rdi, 16
+    dec eax
+    jnz 5b
+    jmp backward_done
+
+.macro MOVED                         # preimage of [r10] -> xmm0, advance
+    vmovdqu xmm0, [r10]
+    vpxor xmm0, xmm0, xmm3
+    vpaddq xmm0, xmm0, xmm2
+    test ecx, ecx
+    jz  93f
+    vpshufd xmm0, xmm0, 0x4e
+93: add r10, rsi
+.endm
+
+below:                               # preimages below Y, then the set from Y up
+    mov eax, ebp
+7:  MOVED
+    vmovdqu [rdi], xmm0
+    cmp [rdi], r9
+    jge 8f
+    add rdi, 16
+    dec eax
+    jnz 7b
+8:  cmp rdi, r11
+    je  9f
+    lea rax, [r9 - 1]                # clip the last one
+    cmp [rdi - 8], rax
+    jle 9f
+    mov [rdi - 8], rax
+9:  mov r10, r12                     # skip intervals that end before Y
+10: cmp r10, rdx
+    jae backward_done
+    cmp [r10 + 8], r9
+    jge 11f
+    add r10, 16
+    jmp 10b
+11: vmovdqu xmm0, [r10]
+    vmovdqu [rdi], xmm0
+    cmp [rdi], r9
+    jge 12f
+    mov [rdi], r9
+12: jmp join_copy
+
+above:                               # the set up to Y, then preimages above it
+    mov r8, r12
+13: vmovdqu xmm0, [r8]
+    vmovdqu [rdi], xmm0
+    cmp [rdi], r9
+    jg  14f
+    add rdi, 16
+    add r8, 16
+    cmp r8, rdx
+    jb  13b
+14: cmp rdi, r11
+    je  15f
+    cmp [rdi - 8], r9
+    jle 15f
+    mov [rdi - 8], r9
+15: inc r9                           # from here on: at least Y + 1
+    mov eax, ebp
+16: MOVED                            # skip preimages that end before that
+    vmovdqu [rdi], xmm0
+    cmp [rdi + 8], r9
+    jge 17f
+    dec eax
+    jnz 16b
+    jmp backward_done
+17: cmp [rdi], r9
+    jge 18f
+    mov [rdi], r9
+18: cmp rdi, r11                     # touching the previous interval: fuse them
+    je  19f
+    mov r8, [rdi - 8]
+    inc r8
+    cmp r8, [rdi]
+    jne 19f
+    mov r8, [rdi + 8]
+    mov [rdi - 8], r8
+    sub rdi, 16
+19: add rdi, 16
+    dec eax
+    jz  backward_done
+20: MOVED
+    vmovdqu [rdi], xmm0
+    add rdi, 16
+    dec eax
+    jnz 20b
+    jmp backward_done
+
+join_copy:                           # [rdi] holds the first of the upper part
+    cmp rdi, r11
+    je  21f
+    mov r8, [rdi - 8]
+    inc r8
+    cmp r8, [rdi]
+    jne 21f
+    mov r8, [rdi + 8]
+    mov [rdi - 8], r8
+    sub rdi, 16
+21: add rdi, 16
+    add r10, 16
+    cmp r10, rdx
+    jae backward_done
+    vmovdqu xmm0, [r10]
+    vmovdqu [rdi], xmm0
+    jmp 21b
+
+backward_done:
+    sub rdi, r11
+    shr edi, 4
+    mov ebp, edi
+    xor eax, eax
+    test ebp, ebp
+    jz  print_u64                    # nothing reaches 2026
+    xchg r11, r12
+    jmp step
+
+    # ---- count: r13 pieces against the set ----
+meet:
+    # spare[k] = (end of interval k, values in earlier intervals); entry -1 is an
+    # empty interval below everything
+    mov rax, -4 * WIDE
+    mov [r12 - 16], rax
+    dec rax
+    mov [r11 - 16], rax
+    mov qword ptr [r11 - 8], 0
+    xor ecx, ecx
+    xor eax, eax                     # values so far
+22: mov rdx, [r12 + rcx + 8]
+    mov [r11 + rcx], rdx
+    mov [r11 + rcx + 8], rax
+    sub rdx, [r12 + rcx]
+    lea rax, [rax + rdx + 1]
+    add rcx, 16
+    mov edx, ebp
+    shl edx, 4
+    cmp ecx, edx
+    jb  22b
+    sub r11, r12                     # spare entry = set entry + r11
+    xor eax, eax                     # answer
+
+.macro COUNT_UP_TO x                 # rdx = values in the set that are <= \x
+    lea rsi, [r12 - 16]
+    lea edi, [rbp + 1]
+94: mov ecx, edi                     # last entry starting at or before \x
+    shr ecx, 1
+    jz  95f
+    sub edi, ecx
+    shl ecx, 4
+    add rcx, rsi
+    cmp [rcx], \x
+    cmovle rsi, rcx
+    jmp 94b
+95: mov rdx, [rsi + r11]
+    cmp rdx, \x
+    cmovg rdx, \x
+    sub rdx, [rsi]
+    inc rdx
+    add rdx, [rsi + r11 + 8]
+.endm
+
+23: mov r8, [r14]
+    mov r9, [r14 + 8]
+    dec r8
+    COUNT_UP_TO r9
     add rax, rdx
-    inc rsi
-    jmp 13b
-14: test ecx, ecx
-    jz  15f
-    neg rax
-15: ret
-
-print:
-    lea rsi, [rip + outbuf + 31]
-    mov byte ptr [rsi], 10
-    mov ecx, 10
-21: xor edx, edx
-    div rcx
-    add dl, '0'
-    dec rsi
-    mov [rsi], dl
-    test rax, rax
-    jnz 21b
-    lea rdx, [rip + outbuf + 32]
-    sub rdx, rsi
-    mov eax, SYS_WRITE
-    mov edi, 1
-    syscall
-
-    xor edi, edi
-    jmp exit
-
-usage:
-    lea rsi, [rip + msg_usage]
-    mov edx, msg_usage_len
-    jmp die
-open_failed:
-    lea rsi, [rip + msg_open]
-    mov edx, msg_open_len
-    jmp die
-too_big:
-    lea rsi, [rip + msg_big]
-    mov edx, msg_big_len
-die:
-    mov eax, SYS_WRITE
-    mov edi, 2
-    syscall
-    mov edi, 1
-exit:
-    mov eax, SYS_EXIT
-    syscall
+    COUNT_UP_TO r8
+    sub rax, rdx
+    add r14, 16
+    dec r13d
+    jnz 23b
+    jmp print_u64
