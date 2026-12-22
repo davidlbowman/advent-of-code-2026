@@ -1,454 +1,405 @@
-# Advent of Code 2026 - Day 7, Part 2
-# x86-64 Linux, raw syscalls, no libc.
-# Location X is never defined directly: it only follows from equating several
-# definitions of other locations. Treat every instruction as a linear equation,
-# solve with Gauss-Jordan elimination (doubles), and print X as "x,y".
+# Advent of Code 2026 - Day 7, Part 2: position of X, which no chain of definitions
+# reaches. Every line is a linear equation, but the system is very sparse, so:
+#   1. "at" and "from" tie two locations together at a fixed offset. A union-find with
+#      offsets absorbs them while parsing; node 0 is the origin.
+#   2. Each "between" becomes a row 2T - A - B = constant over the group roots.
+#   3. A root used by one row only says nothing about the others: drop the row. A root
+#      used by two rows is eliminated by merging them. Short merges go first, which
+#      keeps rows at a handful of terms.
+# Done when a row mentions nothing but X.
+.include "day07/names.inc"
 
-.intel_syntax noprefix
-.globl _start
+# node: +0 key, +4 dx, +8 dy (offset from parent), +12 parent * 16 (word)
+.equ OFFX, 4
+.equ OFFY, 8
+.equ PARENT, 12
+# row: +0 terms, +8 / +16 right-hand sides, +24 roots * 16 (words), +48 coefficients
+.equ ROW, 96
+.equ MAXTERM, 12
+.equ RX, 8
+.equ RY, 16
+.equ ROOTS, 24
+.equ COEFS, 48
+.equ MAXROW, 1000
+.equ KEY_X, 24
 
-.equ SYS_READ,  0
-.equ SYS_WRITE, 1
-.equ SYS_OPEN,  2
-.equ SYS_CLOSE, 3
-.equ SYS_EXIT,  60
-
-.equ BUFSZ, 1 << 20          # max input size
-.equ MAXN,  2046             # max distinct names (matrix width MAXN + 2)
-.equ MAXR,  2048             # max rules (lines) = matrix rows
-.equ RSZ,   48               # rule record size
-
-# rule record: +0 type (0 at, 1 from, 2 between), +8 target, +16 a, +24 b,
-#              +32 x / dx, +40 y / dy
-.equ T_AT,   0
-.equ T_FROM, 1
-.equ T_BTW,  2
-
-.equ TARGET, 0x58            # "X" packed one byte per letter
-
-.section .bss
-.lcomm buf,    BUFSZ
-.lcomm names,  MAXN * 8      # packed names, index = location id
-.lcomm rules,  MAXR * RSZ
-.lcomm matrix, MAXR * (MAXN + 2) * 8
-.lcomm pivrow, MAXN * 8      # per column: pivot row + 1, or 0
-.lcomm target_id, 8
-.lcomm outbuf, 64
+.bss
+.balign 64
+uses:   .skip (MAXNODE + 1) * 16     # per root: up to 7 row numbers, then how many
+.equ USED, 14
+mids:   .skip (MAXROW + 1) * 8       # T, A, B of each "between"
+.balign 64
+rows:   .skip (MAXROW + 1) * ROW
 
 .section .rodata
-msg_usage: .ascii "usage: part2 <input-file>\n"
-.equ msg_usage_len, . - msg_usage
-msg_open:  .ascii "error: cannot open input\n"
-.equ msg_open_len, . - msg_open
-msg_big:   .ascii "error: too many names or rules\n"
-.equ msg_big_len, . - msg_big
-msg_none:  .ascii "error: X cannot be located\n"
-.equ msg_none_len, . - msg_none
-
 .balign 16
-absmask:  .quad 0x7fffffffffffffff, 0
-one:      .double 1.0
-two:      .double 2.0
-eps_piv:  .double 1e-9
-eps_free: .double 1e-6
+sign_off: .long 0x7fffffff, 0, 0, 0
+tiny:   .float 0.0001
 
-.section .text
-_start:
-    cmp qword ptr [rsp], 2           # argc
-    jb  usage
-    mov rdi, [rsp + 16]              # argv[1]
-
-    # fd = open(path, O_RDONLY)
-    mov eax, SYS_OPEN
-    xor esi, esi
+# eax = node * 16 -> eax = root * 16, ecx, edx = offset from it. Halves the path.
+# Clobbers edi, ebx.
+.macro FIND
+    xor ecx, ecx
     xor edx, edx
-    syscall
-    test rax, rax
-    js  open_failed
-    mov rbx, rax                     # rbx = fd
+94: movzx edi, word ptr [nodes + rax + PARENT]
+    cmp edi, eax
+    je  95f
+    mov ebx, [nodes + rdi + OFFX]      # zero if the parent is a root
+    add ebx, [nodes + rax + OFFX]
+    mov [nodes + rax + OFFX], ebx
+    add ecx, ebx
+    mov ebx, [nodes + rdi + OFFY]
+    add ebx, [nodes + rax + OFFY]
+    mov [nodes + rax + OFFY], ebx
+    add edx, ebx
+    movzx edi, word ptr [nodes + rdi + PARENT]
+    mov [nodes + rax + PARENT], di
+    mov eax, edi
+    jmp 94b
+95:
+.endm
 
-    # read whole file into buf; rbp = bytes read
-    xor ebp, ebp
-read_loop:
-    mov rdx, BUFSZ - 1               # keep a zero byte after the data
-    sub rdx, rbp
-    jz  read_done
-    mov eax, SYS_READ
-    mov rdi, rbx
-    lea rsi, [rip + buf]
-    add rsi, rbp
-    syscall
-    test rax, rax
-    jle read_done
-    add rbp, rax
-    jmp read_loop
-read_done:
-    mov eax, SYS_CLOSE
-    mov rdi, rbx
-    syscall
-
-    # ---- parse lines into rule records ----
-    lea rsi, [rip + buf]
-    lea r8,  [rsi + rbp]             # end of data
-    lea r12, [rip + rules]
-    xor r13d, r13d                   # rule count
-    lea r14, [rip + names]
-    xor r15d, r15d                   # name count
-    mov rbx, r12                     # current rule
-line_loop:
-    cmp rsi, r8
-    jae build
-    movzx eax, byte ptr [rsi]
-    sub eax, 'A'
-    cmp eax, 25
-    jbe line_start
-    inc rsi                          # newline or stray byte
-    jmp line_loop
-line_start:
-    cmp r13, MAXR
-    jae too_big
-    call read_name
-    call intern
-    mov [rbx + 8], rax               # target
-    add rsi, 4                       # " is "
+BEGIN
+    PARSE_CONSTANTS
+    xor r12d, r12d                   # betweens
+line:
+    cmp byte ptr [rsi], 'A'
+    jb  parsed
+    NAME mov [nodes + rax + PARENT], ax
+    mov ebp, eax                     # target
+    add rsi, 4
     movzx eax, byte ptr [rsi]
     cmp al, 'a'
-    je  rule_at
+    je  at
     cmp al, 'b'
-    je  rule_btw
-    # "<dx>,<dy> from NAME"
-    call parse_int
-    mov [rbx + 32], rax
-    inc rsi                          # ','
-    call parse_int
-    mov [rbx + 40], rax
-    add rsi, 6                       # " from "
-    call read_name
-    call intern
-    mov [rbx + 16], rax
-    mov qword ptr [rbx], T_FROM
-    jmp rule_done
-rule_at:
-    add rsi, 3                       # "at "
-    call parse_int
-    mov [rbx + 32], rax
-    inc rsi                          # ','
-    call parse_int
-    mov [rbx + 40], rax
-    mov qword ptr [rbx], T_AT
-    jmp rule_done
-rule_btw:
-    add rsi, 8                       # "between "
-    call read_name
-    call intern
-    mov [rbx + 16], rax
-    add rsi, 5                       # " and "
-    call read_name
-    call intern
-    mov [rbx + 24], rax
-    mov qword ptr [rbx], T_BTW
-rule_done:
-    add rbx, RSZ
-    inc r13
-    jmp line_loop
-
-build:
-    # ---- build the linear system: one row per rule, a column per name ----
-    # columns 0..N-1 are locations, N and N+1 are the x and y right-hand sides
-    mov rax, TARGET
-    call intern
-    mov [rip + target_id], rax
-    lea r9,  [rip + matrix]
-    lea r11, [r15 + 2]               # W = columns
-    lea r10, [r11 * 8]               # row stride in bytes
-    movsd xmm6, [rip + one]
-    movsd xmm7, [rip + two]
-    mov rbx, r12
-    xor ecx, ecx
-build_loop:
-    cmp rcx, r13
-    jae elim
-    mov rdi, rcx
-    imul rdi, r10
-    add rdi, r9                      # row pointer
-    mov rax, [rbx]
-    mov rdx, [rbx + 8]               # target
-    cmp rax, T_FROM
-    je  b_from
-    ja  b_btw
-    # target = (x, y)
-    movsd xmm0, [rdi + rdx * 8]
-    addsd xmm0, xmm6
-    movsd [rdi + rdx * 8], xmm0
-    jmp b_rhs
-b_from:
-    # target - other = (dx, dy)
-    movsd xmm0, [rdi + rdx * 8]
-    addsd xmm0, xmm6
-    movsd [rdi + rdx * 8], xmm0
-    mov rdx, [rbx + 16]
-    movsd xmm0, [rdi + rdx * 8]
-    subsd xmm0, xmm6
-    movsd [rdi + rdx * 8], xmm0
-b_rhs:
-    cvtsi2sd xmm0, qword ptr [rbx + 32]
-    movsd [rdi + r15 * 8], xmm0
-    cvtsi2sd xmm0, qword ptr [rbx + 40]
-    movsd [rdi + r15 * 8 + 8], xmm0
-    jmp b_next
-b_btw:
-    # 2 target - a - b = 0
-    movsd xmm0, [rdi + rdx * 8]
-    addsd xmm0, xmm7
-    movsd [rdi + rdx * 8], xmm0
-    mov rdx, [rbx + 16]
-    movsd xmm0, [rdi + rdx * 8]
-    subsd xmm0, xmm6
-    movsd [rdi + rdx * 8], xmm0
-    mov rdx, [rbx + 24]
-    movsd xmm0, [rdi + rdx * 8]
-    subsd xmm0, xmm6
-    movsd [rdi + rdx * 8], xmm0
-b_next:
-    add rbx, RSZ
-    inc rcx
-    jmp build_loop
-
-    # ---- Gauss-Jordan elimination with partial pivoting ----
-    # rcx = column, rbp = next pivot row, r8 = pivot row pointer
-elim:
-    movsd xmm5, [rip + absmask]
-    xor ebp, ebp
-    xor ecx, ecx
-col_loop:
-    cmp rcx, r15
-    jae elim_done
-    cmp rbp, r13
-    jae elim_done
-    # find the row >= rbp with the largest |m[row][c]|
-    mov rsi, rbp
-    xorpd xmm1, xmm1
-    mov rdx, rbp
-find_loop:
-    cmp rdx, r13
-    jae find_done
-    mov rdi, rdx
-    imul rdi, r10
-    add rdi, r9
-    movsd xmm0, [rdi + rcx * 8]
-    andpd xmm0, xmm5
-    comisd xmm0, xmm1
-    jbe 1f
-    movapd xmm1, xmm0
-    mov rsi, rdx
-1:  inc rdx
-    jmp find_loop
-find_done:
-    comisd xmm1, [rip + eps_piv]
-    jbe col_next                     # no pivot in this column
-    # swap rows rsi and rbp (columns c..W-1; earlier ones are zero)
-    mov r8, rbp
-    imul r8, r10
-    add r8, r9
-    imul rsi, r10
-    add rsi, r9
-    mov rax, rcx
-2:  cmp rax, r11
-    jae 3f
-    movsd xmm0, [r8 + rax * 8]
-    movsd xmm1, [rsi + rax * 8]
-    movsd [r8 + rax * 8], xmm1
-    movsd [rsi + rax * 8], xmm0
-    inc rax
-    jmp 2b
-3:  # scale the pivot row so m[p][c] = 1
-    movsd xmm2, xmm6
-    divsd xmm2, [r8 + rcx * 8]
-    mov rax, rcx
-4:  cmp rax, r11
-    jae 5f
-    movsd xmm0, [r8 + rax * 8]
-    mulsd xmm0, xmm2
-    movsd [r8 + rax * 8], xmm0
-    inc rax
-    jmp 4b
-5:  movsd [r8 + rcx * 8], xmm6
-    lea rax, [rbp + 1]
-    lea rdx, [rip + pivrow]
-    mov [rdx + rcx * 8], rax         # pivot row + 1 for this column
-    # clear column c from every other row
-    xor edx, edx
-row_loop:
-    cmp rdx, r13
-    jae row_done
-    cmp rdx, rbp
-    je  row_next
-    mov rdi, rdx
-    imul rdi, r10
-    add rdi, r9
-    movsd xmm3, [rdi + rcx * 8]      # factor
-    xorpd xmm0, xmm0
-    ucomisd xmm3, xmm0
-    je  row_next
-    lea rax, [rcx + 1]
-6:  cmp rax, r11
-    jae 7f
-    movsd xmm0, [r8 + rax * 8]
-    mulsd xmm0, xmm3
-    movsd xmm1, [rdi + rax * 8]
-    subsd xmm1, xmm0
-    movsd [rdi + rax * 8], xmm1
-    inc rax
-    jmp 6b
-7:  xorpd xmm0, xmm0
-    movsd [rdi + rcx * 8], xmm0
-row_next:
-    inc rdx
-    jmp row_loop
-row_done:
-    inc rbp
-col_next:
-    inc rcx
-    jmp col_loop
-elim_done:
-
-    # ---- the target is fixed if its pivot row has no free columns ----
-    mov rbx, [rip + target_id]
-    lea rdx, [rip + pivrow]
-    mov rax, [rdx + rbx * 8]
-    test rax, rax
-    jz  not_fixed
-    dec rax
-    imul rax, r10
-    lea r8, [r9 + rax]               # target's row
-    movsd xmm2, [rip + eps_free]
-    xor ecx, ecx
-8:  cmp rcx, r15
-    jae 9f
-    cmp rcx, rbx
-    je  10f
-    movsd xmm0, [r8 + rcx * 8]
-    andpd xmm0, xmm5
-    comisd xmm0, xmm2
-    ja  not_fixed
-10: inc rcx
-    jmp 8b
-9:  mov rbx, r8                      # put_signed clobbers r8
-    # ---- print "x,y\n" (rounded to the nearest integer) ----
-    lea rdi, [rip + outbuf + 64]
-    dec rdi
-    mov byte ptr [rdi], 10
-    cvtsd2si rax, qword ptr [rbx + r15 * 8 + 8]
-    call put_signed
-    dec rdi
-    mov byte ptr [rdi], ','
-    cvtsd2si rax, qword ptr [rbx + r15 * 8]
-    call put_signed
-    mov rsi, rdi
-    lea rdx, [rip + outbuf + 64]
-    sub rdx, rsi                     # length
-    mov eax, SYS_WRITE
-    mov edi, 1
-    syscall
-
-    xor edi, edi
-    jmp exit
-
-# read_name: rsi -> capital letters packed into rax (one byte each); advances rsi
-read_name:
-    xor eax, eax
-1:  movzx edx, byte ptr [rsi]
-    lea ecx, [rdx - 'A']
-    cmp ecx, 25
-    ja  2f
-    shl rax, 8
-    or  rax, rdx
+    je  between
+    INT r13d
     inc rsi
-    jmp 1b
-2:  ret
-
-# intern: packed name in rax -> location id in rax (adds it if new)
-intern:
-    xor ecx, ecx
-1:  cmp rcx, r15
-    jae 2f
-    cmp [r14 + rcx * 8], rax
-    je  3f
-    inc rcx
-    jmp 1b
-2:  cmp r15, MAXN
+    INT r14d
+    add rsi, 6
+    NAME mov [nodes + rax + PARENT], ax
+    inc rsi
+    jmp tie
+at: add rsi, 3
+    INT r13d
+    inc rsi
+    INT r14d
+    inc rsi
+    xor eax, eax
+tie:                                 # ebp = eax + (r13, r14)
+    FIND
+    add r13d, ecx
+    add r14d, edx
+    mov r15d, eax
+    mov eax, ebp
+    FIND
+    sub r13d, ecx                    # root(ebp) = root(eax) + this
+    sub r14d, edx
+    cmp eax, r15d
+    je  line
+    test eax, eax
+    jnz 1f
+    xchg eax, r15d                   # the origin stays a root
+    neg r13d
+    neg r14d
+1:  mov [nodes + rax + PARENT], r15w
+    mov [nodes + rax + OFFX], r13d
+    mov [nodes + rax + OFFY], r14d
+    jmp line
+between:
+    add rsi, 8
+    NAME mov [nodes + rax + PARENT], ax
+    mov r13d, eax
+    add rsi, 5
+    NAME mov [nodes + rax + PARENT], ax
+    inc rsi
+    cmp r12d, MAXROW
     jae too_big
-    mov [r14 + r15 * 8], rax
-    inc r15
-3:  mov rax, rcx
+    mov [mids + r12 * 8], bp
+    mov [mids + r12 * 8 + 2], r13w
+    mov [mids + r12 * 8 + 4], ax
+    inc r12d
+    jmp line
+
+parsed:
+    mov r14d, r11d
+    shl r14d, 4                      # last node * 16
+    # ---- X: r15 = its root, offset on the stack ----
+    lea rsi, [rip + name_x]
+    NAME mov [nodes + rax + PARENT], ax
+    cmp r14d, eax
+    jb  bad_input                    # never mentioned
+    FIND
+    mov r15d, eax
+    push rcx
+    push rdx
+    test eax, eax
+    jz  x_tied
+
+    # ---- rows ----
+    vmovss xmm12, [rip + tiny]
+    vmovaps xmm13, [rip + sign_off]
+    xor ebp, ebp                     # between
+    mov esi, offset rows
+    xor r13d, r13d                   # row number
+build:
+    cmp ebp, r12d
+    jae built
+    xor r8d, r8d                     # constant
+    xor r9d, r9d
+    xor r10d, r10d                   # terms
+.irp k, 0, 2, 4
+    movzx eax, word ptr [mids + rbp * 8 + \k]
+    FIND
+  .if \k == 0
+    add ecx, ecx
+    add edx, edx
+    sub r8d, ecx
+    sub r9d, edx
+    mov ecx, 0x40000000              # 2.0
+  .else
+    add r8d, ecx
+    add r9d, edx
+    mov ecx, 0xbf800000              # -1.0
+  .endif
+    call add_term
+.endr
+    inc ebp
+    vcvtsi2sd xmm0, xmm14, r8d
+    vcvtsi2sd xmm1, xmm14, r9d
+    vmovsd [rsi + RX], xmm0
+    vmovsd [rsi + RY], xmm1
+    call tidy                        # r10 = terms with a nonzero coefficient
+    test r10d, r10d
+    jz  build
+    cmp r10d, 1
+    jne 2f
+    movzx eax, word ptr [rsi + ROOTS]
+    cmp eax, r15d
+    je  solved
+2:  xor ecx, ecx                     # register the row with its roots
+3:  movzx eax, word ptr [rsi + ROOTS + rcx * 2]
+    movzx edx, word ptr [uses + rax + USED]
+    cmp edx, 7
+    jae too_big
+    lea edi, [rax + rdx * 2]
+    mov [uses + rdi], r13w
+    inc edx
+    mov [uses + rax + USED], dx
+    inc ecx
+    cmp ecx, r10d
+    jb  3b
+    inc r13d
+    add esi, ROW
+    jmp build
+built:
+
+    # ---- eliminate ----
+    mov r12d, 5                      # longest pair of rows to merge in this pass
+pass:
+    inc r12d
+    cmp r12d, 2 * MAXTERM + 2
+    ja  bad_input                    # X is not determined (or needs a denser method)
+    mov r13d, 16                     # root * 16
+root:
+    movzx eax, word ptr [uses + r13 + USED]
+    dec eax
+    cmp eax, 1
+    ja  root_next                    # 0, or 3 and up
+    cmp r13d, r15d
+    je  root_next
+    movzx ebx, word ptr [uses + r13]
+    lea esi, [rbx + rbx * 2]
+    shl esi, 5
+    add esi, offset rows             # rsi = pivot row, ebx = its number
+    test eax, eax
+    jz  drop
+    movzx ebp, word ptr [uses + r13 + 2]
+    lea edi, [rbp + rbp * 2]
+    shl edi, 5
+    add edi, offset rows             # rdi = other row, ebp = its number
+    mov eax, [rsi]
+    mov ecx, [rdi]
+    lea edx, [rax + rcx]
+    cmp edx, r12d
+    ja  root_next
+    cmp eax, ecx                     # the shorter one is folded into the longer
+    jbe merge
+    xchg rsi, rdi
+    xchg ebx, ebp
+merge:
+    vmovd xmm8, ebx
+    vpbroadcastw xmm8, xmm8          # pivot number
+    vmovd xmm9, ebp
+    vpbroadcastw xmm9, xmm9          # other number
+    mov eax, r13d
+    call find_term                   # of rdi -> edx
+    vmovss xmm3, [rdi + COEFS + rdx * 4]
+    mov dword ptr [rdi + COEFS + rdx * 4], 0
+    xchg rsi, rdi
+    call find_term
+    xchg rsi, rdi
+    vdivss xmm3, xmm3, [rsi + COEFS + rdx * 4]   # factor
+    vcvtss2sd xmm4, xmm4, xmm3
+    vmulsd xmm0, xmm4, [rsi + RX]
+    vmovsd xmm1, [rdi + RX]
+    vsubsd xmm1, xmm1, xmm0
+    vmovsd [rdi + RX], xmm1
+    vmulsd xmm0, xmm4, [rsi + RY]
+    vmovsd xmm1, [rdi + RY]
+    vsubsd xmm1, xmm1, xmm0
+    vmovsd [rdi + RY], xmm1
+    xor r9d, r9d                     # term of the pivot row
+fold:
+    movzx eax, word ptr [rsi + ROOTS + r9 * 2]
+    cmp eax, r13d
+    je  fold_next
+    vmulss xmm5, xmm3, [rsi + COEFS + r9 * 4]
+    call find_term
+    cmp edx, [rdi]
+    jae fold_new
+    vmovss xmm6, [rdi + COEFS + rdx * 4]
+    vsubss xmm6, xmm6, xmm5
+    call unuse_pivot
+    vandps xmm7, xmm6, xmm13
+    vcomiss xmm7, xmm12
+    ja  4f
+    vxorps xmm6, xmm6, xmm6          # cancelled: the other row loses this root
+    vmovdqa xmm10, xmm8
+    vmovdqa xmm8, xmm9
+    call unuse_pivot
+    vmovdqa xmm8, xmm10
+4:  vmovss [rdi + COEFS + rdx * 4], xmm6
+    jmp fold_next
+fold_new:                            # the other row takes the pivot's place
+    mov edx, [rdi]
+    cmp edx, MAXTERM
+    jae too_big
+    mov [rdi + ROOTS + rdx * 2], ax
+    vxorps xmm6, xmm6, xmm6
+    vsubss xmm6, xmm6, xmm5
+    vmovss [rdi + COEFS + rdx * 4], xmm6
+    inc edx
+    mov [rdi], edx
+    vpcmpeqw xmm0, xmm8, [uses + rax]
+    vpmovmskb ecx, xmm0
+    tzcnt ecx, ecx
+    add ecx, eax
+    mov [uses + rcx], bp
+fold_next:
+    inc r9d
+    cmp r9d, [rsi]
+    jb  fold
+    mov word ptr [uses + r13 + USED], 0
+    mov rsi, rdi
+    mov r10d, [rsi]
+    call tidy
+    cmp r10d, 1
+    jne root_next
+    movzx eax, word ptr [rsi + ROOTS]
+    cmp eax, r15d
+    je  solved
+root_next:
+    add r13d, 16
+    cmp r13d, r14d
+    jbe root
+    jmp pass
+
+drop:
+    vmovd xmm8, ebx
+    vpbroadcastw xmm8, xmm8
+    xor r9d, r9d
+5:  movzx eax, word ptr [rsi + ROOTS + r9 * 2]
+    call unuse_pivot
+    inc r9d
+    cmp r9d, [rsi]
+    jb  5b
+    jmp root_next
+
+solved:                              # one term: coefficient * X = constant
+    vcvtss2sd xmm2, xmm2, [rsi + COEFS]
+    vmovsd xmm0, [rsi + RX]
+    vmovsd xmm1, [rsi + RY]
+    vdivsd xmm0, xmm0, xmm2
+    vdivsd xmm1, xmm1, xmm2
+    vcvtsd2si rax, xmm0
+    vcvtsd2si rbx, xmm1
+    pop rdx
+    pop rcx
+    movsxd rdx, edx
+    movsxd rcx, ecx
+    add rdx, rbx
+    add rax, rcx
+    jmp print_xy
+x_tied:
+    pop rdx
+    pop rax
+    movsxd rdx, edx
+    movsxd rax, eax
+    jmp print_xy
+
+# add coefficient ecx (float bits) for root eax to the row at rsi, r10 terms so far
+add_term:
+    test eax, eax
+    jz  7f                           # the origin: position 0
+    vmovd xmm0, ecx
+    xor edx, edx
+6:  cmp edx, r10d
+    jae 8f
+    cmp [rsi + ROOTS + rdx * 2], ax
+    je  9f
+    inc edx
+    jmp 6b
+8:  mov [rsi + ROOTS + rdx * 2], ax
+    vmovss [rsi + COEFS + rdx * 4], xmm0
+    inc r10d
+7:  ret
+9:  vaddss xmm0, xmm0, [rsi + COEFS + rdx * 4]
+    vmovss [rsi + COEFS + rdx * 4], xmm0
     ret
 
-# parse_int: optional sign then digits at rsi -> rax; advances rsi
-parse_int:
-    xor eax, eax
-    xor ecx, ecx                     # 1 if negative
-    movzx edx, byte ptr [rsi]
-    cmp dl, '-'
-    jne 1f
-    mov ecx, 1
-    inc rsi
-    jmp 2f
-1:  cmp dl, '+'
-    jne 2f
-    inc rsi
-2:  movzx edx, byte ptr [rsi]
-    sub edx, '0'
-    cmp edx, 9
-    ja  3f
-    imul rax, rax, 10
-    add rax, rdx
-    inc rsi
-    jmp 2b
-3:  test ecx, ecx
-    jz  4f
-    neg rax
-4:  ret
+# squeeze zero coefficients out of the row at rsi with r10 terms; r10 = new count
+tidy:
+    xor ecx, ecx
+    xor edx, edx
+10: cmp ecx, r10d
+    jae 11f
+    movzx eax, word ptr [rsi + ROOTS + rcx * 2]
+    mov edi, [rsi + COEFS + rcx * 4]
+    mov [rsi + ROOTS + rdx * 2], ax
+    mov [rsi + COEFS + rdx * 4], edi
+    inc ecx
+    add edi, edi                     # +0 and -0 both vanish
+    cmp edi, 1
+    sbb edx, -1
+    jmp 10b
+11: mov r10d, edx
+    mov [rsi], edx
+    ret
 
-# put_signed: write rax in decimal just before rdi; rdi -> first byte written
-put_signed:
-    mov r8, rax
-    test rax, rax
-    jns 1f
-    neg rax
-1:  mov ecx, 10
-2:  xor edx, edx
-    div rcx
-    add dl, '0'
-    dec rdi
-    mov [rdi], dl
-    test rax, rax
-    jnz 2b
-    test r8, r8
-    jns 3f
-    dec rdi
-    mov byte ptr [rdi], '-'
-3:  ret
+# edx = index of root eax in the row at rdi, or its term count or more if absent
+find_term:
+    vmovd xmm0, eax
+    vpbroadcastw ymm0, xmm0
+    vpcmpeqw ymm0, ymm0, [rdi + ROOTS]
+    vpmovmskb edx, ymm0
+    tzcnt edx, edx                   # 32 if absent; leftovers lie past the count
+    shr edx, 1
+    ret
 
-usage:
-    lea rsi, [rip + msg_usage]
-    mov edx, msg_usage_len
-    jmp die
-open_failed:
-    lea rsi, [rip + msg_open]
-    mov edx, msg_open_len
-    jmp die
-too_big:
-    lea rsi, [rip + msg_big]
-    mov edx, msg_big_len
-    jmp die
-not_fixed:
-    lea rsi, [rip + msg_none]
-    mov edx, msg_none_len
-die:
-    mov eax, SYS_WRITE
-    mov edi, 2
-    syscall
-    mov edi, 1
-exit:
-    mov eax, SYS_EXIT
-    syscall
+# remove the row broadcast in xmm8 from the list of root eax
+unuse_pivot:
+    vpcmpeqw xmm0, xmm8, [uses + rax]
+    vpmovmskb ecx, xmm0
+    tzcnt ecx, ecx
+    add ecx, eax                     # its entry
+    movzx r10d, word ptr [uses + rax + USED]
+    dec r10d
+    mov [uses + rax + USED], r10w
+    lea r10d, [rax + r10 * 2]
+    movzx r10d, word ptr [uses + r10]
+    mov [uses + rcx], r10w           # last one fills the gap
+    ret
+
+.section .rodata
+name_x: .ascii "X\n      "

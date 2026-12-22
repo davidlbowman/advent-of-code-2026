@@ -1,329 +1,166 @@
-# Advent of Code 2026 - Day 7, Part 1
-# x86-64 Linux, raw syscalls, no libc.
-# Locations are defined absolutely, as an offset from another location, or as
-# the midpoint of two others (some more than once, some never resolvable).
-# Propagate known positions to a fixpoint, then print SHOVEL as "x,y".
+# Advent of Code 2026 - Day 7, Part 1: position of SHOVEL.
+# Positions are resolved while parsing. A line that needs a location not known yet is
+# hung on that location's waiting list and picked up when it becomes known, so every
+# line is looked at once or twice, and reading stops as soon as SHOVEL is placed.
+.include "day07/names.inc"
 
-.intel_syntax noprefix
-.globl _start
+# node: +0 key, +4 x, +8 y, +12 waiting rule (word), +14 known (word)
+# rule: +0 target, +2 other location, +4 next waiting, +6 kind (words), +8 dx, +12 dy
+.equ X, 4
+.equ Y, 8
+.equ WAIT, 12
+.equ KNOWN, 14
+.equ FROM, 0
+.equ BETWEEN, 1
+.equ MAXRULE, 4000
+.equ SHOVEL, 19 | 8 << 5 | 15 << 10 | 22 << 15 | 5 << 20 | 12 << 25
 
-.equ SYS_READ,  0
-.equ SYS_WRITE, 1
-.equ SYS_OPEN,  2
-.equ SYS_CLOSE, 3
-.equ SYS_EXIT,  60
+.bss
+rules:  .skip (MAXRULE + 1) * 16
 
-.equ BUFSZ, 1 << 20          # max input size
-.equ MAXN,  1 << 14          # max distinct names
-.equ MAXR,  1 << 14          # max rules (lines)
-.equ RSZ,   48               # rule record size
-
-# rule record: +0 type (0 at, 1 from, 2 between), +8 target, +16 a, +24 b,
-#              +32 x / dx, +40 y / dy
-.equ T_AT,   0
-.equ T_FROM, 1
-.equ T_BTW,  2
-
-.equ SHOVEL, 0x53484F56454C  # "SHOVEL" packed one byte per letter
-
-.section .bss
-.lcomm buf,    BUFSZ
-.lcomm names,  MAXN * 8      # packed names, index = location id
-.lcomm rules,  MAXR * RSZ
-.lcomm known,  MAXN
-.lcomm px,     MAXN * 8
-.lcomm py,     MAXN * 8
-.lcomm outbuf, 64
-
-.section .rodata
-msg_usage: .ascii "usage: part1 <input-file>\n"
-.equ msg_usage_len, . - msg_usage
-msg_open:  .ascii "error: cannot open input\n"
-.equ msg_open_len, . - msg_open
-msg_big:   .ascii "error: too many names or rules\n"
-.equ msg_big_len, . - msg_big
-msg_none:  .ascii "error: SHOVEL cannot be located\n"
-.equ msg_none_len, . - msg_none
-
-.section .text
-_start:
-    cmp qword ptr [rsp], 2           # argc
-    jb  usage
-    mov rdi, [rsp + 16]              # argv[1]
-
-    # fd = open(path, O_RDONLY)
-    mov eax, SYS_OPEN
-    xor esi, esi
-    xor edx, edx
-    syscall
-    test rax, rax
-    js  open_failed
-    mov rbx, rax                     # rbx = fd
-
-    # read whole file into buf; rbp = bytes read
-    xor ebp, ebp
-read_loop:
-    mov rdx, BUFSZ - 1               # keep a zero byte after the data
-    sub rdx, rbp
-    jz  read_done
-    mov eax, SYS_READ
-    mov rdi, rbx
-    lea rsi, [rip + buf]
-    add rsi, rbp
-    syscall
-    test rax, rax
-    jle read_done
-    add rbp, rax
-    jmp read_loop
-read_done:
-    mov eax, SYS_CLOSE
-    mov rdi, rbx
-    syscall
-
-    # ---- parse lines into rule records ----
-    lea rsi, [rip + buf]
-    lea r8,  [rsi + rbp]             # end of data
-    lea r12, [rip + rules]
-    xor r13d, r13d                   # rule count
-    lea r14, [rip + names]
-    xor r15d, r15d                   # name count
-    mov rbx, r12                     # current rule
-line_loop:
-    cmp rsi, r8
-    jae solve
-    movzx eax, byte ptr [rsi]
-    sub eax, 'A'
-    cmp eax, 25
-    jbe line_start
-    inc rsi                          # newline or stray byte
-    jmp line_loop
-line_start:
-    cmp r13, MAXR
-    jae too_big
-    call read_name
-    call intern
-    mov [rbx + 8], rax               # target
+BEGIN
+    PARSE_CONSTANTS
+    xor r12d, r12d                   # rules hung, * 16
+    sub rsp, (MAXNODE + 1) * 4       # stack of newly known nodes
+line:                                # ebx = target, r13 = a, r14 = b
+    cmp byte ptr [rsi], 'A'
+    jb  bad_input                    # ran out of lines
+    NAME
+    mov ebx, eax
     add rsi, 4                       # " is "
     movzx eax, byte ptr [rsi]
     cmp al, 'a'
-    je  rule_at
+    je  at
     cmp al, 'b'
-    je  rule_btw
-    # "<dx>,<dy> from NAME"
-    call parse_int
-    mov [rbx + 32], rax
-    inc rsi                          # ','
-    call parse_int
-    mov [rbx + 40], rax
-    add rsi, 6                       # " from "
-    call read_name
-    call intern
-    mov [rbx + 16], rax
-    mov qword ptr [rbx], T_FROM
-    jmp rule_done
-rule_at:
-    add rsi, 3                       # "at "
-    call parse_int
-    mov [rbx + 32], rax
-    inc rsi                          # ','
-    call parse_int
-    mov [rbx + 40], rax
-    mov qword ptr [rbx], T_AT
-    jmp rule_done
-rule_btw:
-    add rsi, 8                       # "between "
-    call read_name
-    call intern
-    mov [rbx + 16], rax
-    add rsi, 5                       # " and "
-    call read_name
-    call intern
-    mov [rbx + 24], rax
-    mov qword ptr [rbx], T_BTW
-rule_done:
-    add rbx, RSZ
-    inc r13
-    jmp line_loop
+    je  between
 
-    # ---- propagate until nothing changes ----
-solve:
-    lea r9,  [rip + known]
-    lea r10, [rip + px]
-    lea r11, [rip + py]
-fix_pass:
-    xor ebp, ebp                     # changed flag
-    mov rbx, r12
-    xor ecx, ecx
-rule_loop:
-    cmp rcx, r13
-    jae pass_done
-    mov rdi, [rbx + 8]               # target
-    cmp byte ptr [r9 + rdi], 0
-    jne rule_next                    # already placed
-    mov rax, [rbx]
-    cmp rax, T_FROM
-    je  do_from
-    ja  do_btw
-    mov rax, [rbx + 32]
-    mov rdx, [rbx + 40]
+    INT r13d                         # "<dx>,<dy> from A"
+    inc rsi
+    INT r14d
+    add rsi, 6
+    NAME
+    inc rsi
+    cmp word ptr [nodes + rbx + KNOWN], 0
+    jne line                         # nothing new to learn
+    cmp word ptr [nodes + rax + KNOWN], 0
+    je  1f
+    add r13d, [nodes + rax + X]
+    add r14d, [nodes + rax + Y]
     jmp place
-do_from:
-    mov rsi, [rbx + 16]
-    cmp byte ptr [r9 + rsi], 0
-    je  rule_next
-    mov rax, [r10 + rsi * 8]
-    add rax, [rbx + 32]
-    mov rdx, [r11 + rsi * 8]
-    add rdx, [rbx + 40]
+1:  add r12d, 16
+    cmp r12d, MAXRULE * 16
+    ja  too_big
+    mov [rules + r12], bx
+    mov word ptr [rules + r12 + 6], FROM
+    mov [rules + r12 + 8], r13d
+    mov [rules + r12 + 12], r14d
+    movzx ecx, word ptr [nodes + rax + WAIT]
+    mov [rules + r12 + 4], cx
+    mov ecx, r12d
+    shr ecx, 4
+    mov [nodes + rax + WAIT], cx
+    jmp line
+
+at: add rsi, 3                       # "at <x>,<y>"
+    INT r13d
+    inc rsi
+    INT r14d
+    inc rsi
+    cmp word ptr [nodes + rbx + KNOWN], 0
+    jne line
     jmp place
-do_btw:
-    mov rsi, [rbx + 16]
-    cmp byte ptr [r9 + rsi], 0
-    je  rule_next
-    mov r8, [rbx + 24]
-    cmp byte ptr [r9 + r8], 0
-    je  rule_next
-    mov rax, [r10 + rsi * 8]
-    add rax, [r10 + r8 * 8]
-    sar rax, 1
-    mov rdx, [r11 + rsi * 8]
-    add rdx, [r11 + r8 * 8]
-    sar rdx, 1
+
+between:
+    add rsi, 8                       # "between A and B"
+    NAME
+    mov r13d, eax
+    add rsi, 5
+    NAME
+    inc rsi
+    cmp word ptr [nodes + rbx + KNOWN], 0
+    jne line
+    cmp word ptr [nodes + rax + KNOWN], 0
+    je  4f                           # wait for eax, then look at r13
+    xchg eax, r13d
+    cmp word ptr [nodes + rax + KNOWN], 0
+    je  4f
+    mov ecx, r13d
+    mov r13d, [nodes + rax + X]
+    mov r14d, [nodes + rax + Y]
+    add r13d, [nodes + rcx + X]
+    add r14d, [nodes + rcx + Y]
+    sar r13d, 1
+    sar r14d, 1
+    jmp place
+4:  add r12d, 16
+    cmp r12d, MAXRULE * 16
+    ja  too_big
+    mov [rules + r12], bx
+    mov [rules + r12 + 2], r13w
+    mov word ptr [rules + r12 + 6], BETWEEN
+    movzx ecx, word ptr [nodes + rax + WAIT]
+    mov [rules + r12 + 4], cx
+    mov ecx, r12d
+    shr ecx, 4
+    mov [nodes + rax + WAIT], cx
+    jmp line
+
+    # ---- node ebx is at (r13d, r14d): record it and everything that follows ----
 place:
-    mov [r10 + rdi * 8], rax
-    mov [r11 + rdi * 8], rdx
-    mov byte ptr [r9 + rdi], 1
-    mov ebp, 1
-rule_next:
-    add rbx, RSZ
-    inc rcx
-    jmp rule_loop
-pass_done:
+    xor ebp, ebp                     # stack height
+    xor r15d, r15d
+set_node:
+    mov [nodes + rbx + X], r13d
+    mov [nodes + rbx + Y], r14d
+    mov word ptr [nodes + rbx + KNOWN], 1
+    cmp dword ptr [nodes + rbx + KEY], SHOVEL
+    je  found
+    cmp word ptr [nodes + rbx + WAIT], 0
+    je  5f
+    mov [rsp + rbp * 4], ebx
+    inc ebp
+5:  test r15d, r15d
+    jnz waiting                      # in the middle of a list
+next_node:
+    xor r15d, r15d
     test ebp, ebp
-    jnz fix_pass
+    jz  line
+    dec ebp
+    mov edi, [rsp + rbp * 4]         # edi = known node
+    movzx r15d, word ptr [nodes + rdi + WAIT]
+    shl r15d, 4
+waiting:                             # r15 = rule
+    test r15d, r15d
+    jz  next_node
+    mov ecx, r15d
+    movzx r15d, word ptr [rules + rcx + 4]
+    shl r15d, 4
+    movzx ebx, word ptr [rules + rcx]
+    cmp word ptr [nodes + rbx + KNOWN], 0
+    jne waiting
+    mov r13d, [nodes + rdi + X]
+    mov r14d, [nodes + rdi + Y]
+    cmp word ptr [rules + rcx + 6], FROM
+    jne 6f
+    add r13d, [rules + rcx + 8]
+    add r14d, [rules + rcx + 12]
+    jmp set_node
+6:  movzx eax, word ptr [rules + rcx + 2]
+    cmp word ptr [nodes + rax + KNOWN], 0
+    je  7f
+    add r13d, [nodes + rax + X]
+    add r14d, [nodes + rax + Y]
+    sar r13d, 1
+    sar r14d, 1
+    jmp set_node
+7:  mov [rules + rcx + 2], di        # now wait for the other one
+    movzx edx, word ptr [nodes + rax + WAIT]
+    mov [rules + rcx + 4], dx
+    shr ecx, 4
+    mov [nodes + rax + WAIT], cx
+    jmp waiting
 
-    # ---- look up SHOVEL ----
-    mov rax, SHOVEL
-    call intern
-    cmp byte ptr [r9 + rax], 0
-    je  no_shovel
-    mov rbx, rax
-
-    # ---- print "x,y\n" ----
-    lea rdi, [rip + outbuf + 64]
-    dec rdi
-    mov byte ptr [rdi], 10
-    mov rax, [r11 + rbx * 8]
-    call put_signed
-    dec rdi
-    mov byte ptr [rdi], ','
-    mov rax, [r10 + rbx * 8]
-    call put_signed
-    mov rsi, rdi
-    lea rdx, [rip + outbuf + 64]
-    sub rdx, rsi                     # length
-    mov eax, SYS_WRITE
-    mov edi, 1
-    syscall
-
-    xor edi, edi
-    jmp exit
-
-# read_name: rsi -> capital letters packed into rax (one byte each); advances rsi
-read_name:
-    xor eax, eax
-1:  movzx edx, byte ptr [rsi]
-    lea ecx, [rdx - 'A']
-    cmp ecx, 25
-    ja  2f
-    shl rax, 8
-    or  rax, rdx
-    inc rsi
-    jmp 1b
-2:  ret
-
-# intern: packed name in rax -> location id in rax (adds it if new)
-intern:
-    xor ecx, ecx
-1:  cmp rcx, r15
-    jae 2f
-    cmp [r14 + rcx * 8], rax
-    je  3f
-    inc rcx
-    jmp 1b
-2:  cmp r15, MAXN
-    jae too_big
-    mov [r14 + r15 * 8], rax
-    inc r15
-3:  mov rax, rcx
-    ret
-
-# parse_int: optional sign then digits at rsi -> rax; advances rsi
-parse_int:
-    xor eax, eax
-    xor ecx, ecx                     # 1 if negative
-    movzx edx, byte ptr [rsi]
-    cmp dl, '-'
-    jne 1f
-    mov ecx, 1
-    inc rsi
-    jmp 2f
-1:  cmp dl, '+'
-    jne 2f
-    inc rsi
-2:  movzx edx, byte ptr [rsi]
-    sub edx, '0'
-    cmp edx, 9
-    ja  3f
-    imul rax, rax, 10
-    add rax, rdx
-    inc rsi
-    jmp 2b
-3:  test ecx, ecx
-    jz  4f
-    neg rax
-4:  ret
-
-# put_signed: write rax in decimal just before rdi; rdi -> first byte written
-put_signed:
-    mov r8, rax
-    test rax, rax
-    jns 1f
-    neg rax
-1:  mov ecx, 10
-2:  xor edx, edx
-    div rcx
-    add dl, '0'
-    dec rdi
-    mov [rdi], dl
-    test rax, rax
-    jnz 2b
-    test r8, r8
-    jns 3f
-    dec rdi
-    mov byte ptr [rdi], '-'
-3:  ret
-
-usage:
-    lea rsi, [rip + msg_usage]
-    mov edx, msg_usage_len
-    jmp die
-open_failed:
-    lea rsi, [rip + msg_open]
-    mov edx, msg_open_len
-    jmp die
-too_big:
-    lea rsi, [rip + msg_big]
-    mov edx, msg_big_len
-    jmp die
-no_shovel:
-    lea rsi, [rip + msg_none]
-    mov edx, msg_none_len
-die:
-    mov eax, SYS_WRITE
-    mov edi, 2
-    syscall
-    mov edi, 1
-exit:
-    mov eax, SYS_EXIT
-    syscall
+found:
+    movsxd rax, r13d
+    movsxd rdx, r14d
+    jmp print_xy
