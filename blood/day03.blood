@@ -1,0 +1,105 @@
+/// Day 3: count squares of trees.
+///
+/// Let p = (r, c) be the topmost corner and (dr, dc) its edge going down and right. The
+/// other corners lie in row r + dr, in column c - dr and in diagonal r - c + 2 dr. With the
+/// trees stored as bit strings along rows, columns and diagonals, fixing p and dr turns
+/// "every dc" into ANDing three shifted bit strings. Part 1 is dr = 0 alone.
+namespace day03
+
+const MAXD: u64 = 160
+/// Bytes per bit string: MAXD bits, and room to load past them.
+const STR: u64 = 56
+
+@inline(always)
+@overflow(wrap)
+fn set_bit(mut s: [u8], base: u64, bit: u64) {
+    let i: u64 = base + (bit >> 3)
+    s[i] = s[i] | (1u8 << (bit & 7).to_u8())
+}
+
+@overflow(wrap)
+pub fn solve(d: [u8], n: u64, tilted: bool) -> u64 {
+    let w: u64 = 0
+    while d[w] != '\n' { w += 1 }
+    let h: u64 = (n + 1) / (w + 1)
+    aoc.check(w <= MAXD && h <= MAXD)
+    let rows: [u8; 8960] = [0u8; 8960]
+    let cols: [u8; 8960] = [0u8; 8960]
+    let diags: [u8; 17920] = [0u8; 17920]
+    for r in 0..h {
+        let line: u64 = r * (w + 1)
+        let c0: u64 = 0
+        while c0 < w {
+            let m: u64 = aoc.mask32(d, line + c0, '#').to_u64()
+            if w - c0 < 32 { m = m & ((1u64 << (w - c0)) - 1) }
+            while m != 0 {
+                let c: u64 = c0 + m.trailing_zeros()
+                m = m & (m - 1)
+                set_bit(mut rows, r * STR, c)
+                set_bit(mut cols, c * STR, r)
+                // diagonal cells are numbered by ceil((r + c) / 2)
+                set_bit(mut diags, (r + w - 1 - c) * STR, (r + c + 1) >> 1)
+            }
+            c0 += 32
+        }
+    }
+    let total: u64 = 0
+    for r in 0..h {
+        for word in 0..(w + 63) / 64 {
+            let m: u64 = std.bytes.load_u64_le(rows, r * STR + word * 8)
+            while m != 0 {
+                let c: u64 = word * 64 + m.trailing_zeros()
+                m = m & (m - 1)
+                let steps: u64 = 1
+                if tilted {
+                    if r + 2 > h { continue }
+                    let room: u64 = h - 1 - r
+                    steps = if c + 1 < room { c + 1 } else { room }
+                }
+                total += count(rows, cols, diags, r, c, r + w - 1 - c, steps)
+            }
+        }
+    }
+    total
+}
+
+@inline(always)
+@overflow(wrap)
+fn count(rows: [u8; 8960], cols: [u8; 8960], diags: [u8; 17920], r: u64, c: u64, diag: u64, steps: u64) -> u64 {
+    // bit 0 of each is dc = 1
+    let d: u64 = ((r + c + 1) >> 1) + 1
+    let row: u64 = r * STR + ((c + 1) >> 3)
+    let col: u64 = c * STR + ((r + 1) >> 3)
+    let dia: u64 = diag * STR + (d >> 3)
+    let row_bits: simd<u32, 8> = std.simd.u32x8.splat(((c + 1) & 7).to_u32())
+    let col_bits: simd<u32, 8> = std.simd.u32x8.splat(((r + 1) & 7).to_u32())
+    let dia_bits: simd<u32, 8> = std.simd.u32x8.splat((d & 7).to_u32())
+    let eight: simd<u32, 8> = std.simd.u32x8.splat(8)
+    let row_rest: simd<u32, 8> = eight - row_bits
+    let col_rest: simd<u32, 8> = eight - col_bits
+    let dia_rest: simd<u32, 8> = eight - dia_bits
+    let none: simd<u32, 8> = std.simd.u32x8.splat(0)
+    let found: u64 = 0
+    for _ in 0..steps {
+        let v: simd<u32, 8> = ((std.simd.u32x8.load(rows, row) >> row_bits) | (std.simd.u32x8.load(rows, row + 1) << row_rest))
+            & ((std.simd.u32x8.load(cols, col) >> col_bits) | (std.simd.u32x8.load(cols, col + 1) << col_rest))
+            & ((std.simd.u32x8.load(diags, dia) >> dia_bits) | (std.simd.u32x8.load(diags, dia + 1) << dia_rest))
+        if (v == none).bitmask() != 0xff { found += v.popcount().reduce_add().to_u64() }
+        row += STR
+        col -= STR
+        dia += 2 * STR
+    }
+    found
+}
+
+namespace day03.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => out.push_u64(day03.solve(d, n, false)) }?
+}
+
+namespace day03.part2
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => out.push_u64(day03.solve(d, n, true)) }?
+}
