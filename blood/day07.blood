@@ -1,0 +1,441 @@
+/// Day 7: positions given at, relative to, or halfway between other positions.
+namespace day07
+
+/// Interns up to 1023 names of up to 6 letters: node numbers from 1 in order of appearance.
+struct Names {
+    slots: [u16; 2048]
+    keys: [u64; 1024]
+    /// next free node
+    next: u64
+}
+
+@inline(always)
+fn new_names() -> Names {
+    Names { slots: [0u16; 2048], keys: [0u64; 1024], next: 1 }
+}
+
+/// The name at `at`, which moves past it.
+@inline(always)
+@overflow(wrap)
+fn Names.read(mut t: Names, d: [u8], mut at: u64) -> u64 {
+    let word: u64 = std.bytes.load_u64_le(d, at)
+    // letters have bit 0x40, what follows them does not
+    let bits: u64 = (~word & 0x4040404040404040).trailing_zeros() & 0x38
+    let key: u64 = word & ((1u64 << bits) - 1)
+    at += bits >> 3
+    let h: u64 = (key * 0x9E3779B97F4A7C15) >> 53
+    loop {
+        let node: u64 = t.slots[h & 2047].to_u64()
+        if node == 0 { break }
+        if t.keys[node] == key { return node }
+        h += 1
+    }
+    let node: u64 = t.next
+    t.slots[h & 2047] = node.to_u16()
+    t.keys[node] = key
+    t.next = node + 1
+    node
+}
+
+/// Number with an optional sign, of up to 8 digits.
+@inline(always)
+@overflow(wrap)
+fn int(d: [u8], mut at: u64) -> i32 {
+    let minus: bool = d[at] == '-'
+    if d[at] < '0' { at += 1 }
+    let word: u64 = std.bytes.load_u64_le(d, at)
+    let bits: u64 = (~word & 0x1010101010101010).trailing_zeros() & 0x78
+    at += bits >> 3
+    let x: u64 = (word << (64 - bits)) & 0x0f0f0f0f0f0f0f0f
+    x = ((x * 2561) >> 8) & 0x00ff00ff00ff00ff
+    x = ((x * 6553601) >> 16) & 0x0000ffff0000ffff
+    x = (x * 42949672960001) >> 32
+    if minus { 0 - x.to_i32() } else { x.to_i32() }
+}
+
+@derive(Copy)
+struct Node {
+    x: i32
+    y: i32
+    /// first rule waiting for this location, or KNOWN
+    wait: u32
+}
+
+const KNOWN: u32 = 0xffffffff
+
+@derive(Copy)
+struct Rule {
+    target: u32
+    /// the other location, or 0 for "from"
+    other: u32
+    next: u32
+    x: i32
+    y: i32
+}
+
+/// Position of SHOVEL. Positions are resolved while parsing; a line that needs a location
+/// not known yet hangs on that location's list and is picked up when it becomes known.
+@overflow(wrap)
+pub fn part1(d: [u8], n: u64) -> (i64, i64) {
+    let names: Names = new_names()
+    let nodes: [Node; 1024] = [Node { x: 0, y: 0, wait: 0 }; 1024]
+    let rules: [Rule; 1024] = [Rule { target: 0, other: 0, next: 0, x: 0, y: 0 }; 1024]
+    let last: u64 = 0
+    let done: [u16; 1024] = [0u16; 1024]
+    let left: u64 = 0
+    let shovel: u64 = 0x4c45564f4853
+    let at: u64 = 0
+    while at < n {
+        let target: u64 = names.read(d, mut at)
+        at += 4
+        let c: u8 = d[at]
+        let x: i32 = 0
+        let y: i32 = 0
+        let need: u64 = 0
+        let other: u64 = 0
+        if c == 'b' {
+            at += 8
+            let a: u64 = names.read(d, mut at)
+            at += 5
+            let b: u64 = names.read(d, mut at)
+            need = a
+            other = b
+            if nodes[a].wait == KNOWN {
+                need = b
+                other = a
+                if nodes[b].wait == KNOWN {
+                    need = 0
+                    x = (nodes[a].x + nodes[b].x) >> 1
+                    y = (nodes[a].y + nodes[b].y) >> 1
+                }
+            }
+        } else {
+            if c == 'a' { at += 3 }
+            x = int(d, mut at)
+            at += 1
+            y = int(d, mut at)
+            if c != 'a' {
+                at += 6
+                need = names.read(d, mut at)
+                if nodes[need].wait == KNOWN {
+                    x += nodes[need].x
+                    y += nodes[need].y
+                    need = 0
+                }
+            }
+        }
+        at += 1
+        if nodes[target].wait == KNOWN { continue }
+        if need != 0 {
+            last += 1
+            rules[last] = Rule { target: target.to_u32(), other: other.to_u32(), next: nodes[need].wait, x, y }
+            nodes[need].wait = last.to_u32()
+            continue
+        }
+        // known, but not yet passed on
+        nodes[target].x = x
+        nodes[target].y = y
+        done[0] = target.to_u16()
+        left = 1
+        while left > 0 {
+            left -= 1
+            let k: u64 = done[left].to_u64()
+            if names.keys[k] == shovel { return (nodes[k].x.to_i64(), nodes[k].y.to_i64()) }
+            if nodes[k].wait == KNOWN { continue }
+            let r: u64 = nodes[k].wait.to_u64()
+            nodes[k].wait = KNOWN
+            while r != 0 {
+                let rule: Rule = rules[r]
+                let here: u64 = r
+                r = rule.next.to_u64()
+                let t: u64 = rule.target.to_u64()
+                if nodes[t].wait == KNOWN { continue }
+                let nx: i32 = nodes[k].x
+                let ny: i32 = nodes[k].y
+                if rule.other == 0 {
+                    nx += rule.x
+                    ny += rule.y
+                } else {
+                    let o: u64 = rule.other.to_u64()
+                    if nodes[o].wait != KNOWN {
+                        // now wait for the other one
+                        rules[here].other = k.to_u32()
+                        rules[here].next = nodes[o].wait
+                        nodes[o].wait = here.to_u32()
+                        continue
+                    }
+                    nx = (nx + nodes[o].x) >> 1
+                    ny = (ny + nodes[o].y) >> 1
+                }
+                nodes[t].x = nx
+                nodes[t].y = ny
+                done[left] = t.to_u16()
+                left += 1
+            }
+        }
+    }
+    aoc.check(false)
+    (0, 0)
+}
+
+/// Union-find node: offset from its parent.
+@derive(Copy)
+struct Link {
+    parent: u32
+    x: i32
+    y: i32
+}
+
+@derive(Copy)
+struct Place {
+    root: u64
+    x: i32
+    y: i32
+}
+
+@inline
+@overflow(wrap)
+fn find(mut links: [Link; 1024], node: u64) -> Place {
+    let i: u64 = node
+    let x: i32 = 0
+    let y: i32 = 0
+    loop {
+        let l: Link = links[i]
+        if l.parent.to_u64() == i { break }
+        // halve the path; a root's own offset is zero
+        let up: Link = links[l.parent.to_u64()]
+        l.x += up.x
+        l.y += up.y
+        l.parent = up.parent
+        links[i] = l
+        x += l.x
+        y += l.y
+        i = l.parent.to_u64()
+    }
+    Place { root: i, x, y }
+}
+
+const TERMS: u64 = 12
+
+/// sum of coef[i] * root[i] = (x, y)
+@derive(Copy)
+struct Row {
+    len: u64
+    x: f64
+    y: f64
+    root: [u16; 12]
+    coef: [f32; 12]
+}
+
+@inline(always)
+@overflow(wrap)
+fn Row.add(mut r: Row, root: u64, c: f32) -> i32 {
+    // +1: a new term, -1: one that cancelled, 0: neither
+    if root == 0 { return 0 }
+    let i: u64 = 0
+    while i < r.len {
+        if r.root[i].to_u64() == root { break }
+        i += 1
+    }
+    if i == r.len {
+        aoc.check(i < TERMS)
+        r.root[i] = root.to_u16()
+        r.coef[i] = c
+        r.len += 1
+        return 1
+    }
+    r.coef[i] += c
+    if r.coef[i].abs() > 0.0001 { return 0 }
+    r.len -= 1
+    r.root[i] = r.root[r.len]
+    r.coef[i] = r.coef[r.len]
+    -1
+}
+
+/// Rows that mention a root.
+@derive(Copy)
+struct Uses {
+    len: u64
+    row: [u16; 7]
+}
+
+@inline(always)
+@overflow(wrap)
+fn Uses.swap_out(mut u: Uses, row: u64) {
+    for i in 0..7 {
+        if u.row[i].to_u64() == row && i < u.len {
+            u.len -= 1
+            u.row[i] = u.row[u.len]
+            return
+        }
+    }
+}
+
+/// Position of X. "at" and "from" tie locations together at a fixed offset (union-find,
+/// node 0 is the origin); each "between" is a row 2T - A - B = constant over the roots. A
+/// root in one row only says nothing about the others: drop the row. A root in two rows is
+/// eliminated by merging them, short pairs first, until a row mentions nothing but X.
+@overflow(wrap)
+pub fn part2(d: [u8], n: u64) -> (i64, i64) {
+    let names: Names = new_names()
+    let links: [Link; 1024] = [Link { parent: 0, x: 0, y: 0 }; 1024]
+    for i in 0..1024 { links[i].parent = i.to_u32() }
+    let mids: [[u16; 3]; 512] = [[0u16; 3]; 512]
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let target: u64 = names.read(d, mut at)
+        at += 4
+        let c: u8 = d[at]
+        if c == 'b' {
+            at += 8
+            let a: u64 = names.read(d, mut at)
+            at += 5
+            let b: u64 = names.read(d, mut at)
+            at += 1
+            mids[count] = [target.to_u16(), a.to_u16(), b.to_u16()]
+            count += 1
+            continue
+        }
+        if c == 'a' { at += 3 }
+        let x: i32 = int(d, mut at)
+        at += 1
+        let y: i32 = int(d, mut at)
+        let from: u64 = 0
+        if c != 'a' {
+            at += 6
+            from = names.read(d, mut at)
+        }
+        at += 1
+        let p: Place = find(mut links, from)
+        let q: Place = find(mut links, target)
+        if p.root == q.root { continue }
+        let dx: i32 = p.x + x - q.x
+        let dy: i32 = p.y + y - q.y
+        if q.root == 0 {
+            links[p.root] = Link { parent: 0, x: 0 - dx, y: 0 - dy }
+        } else {
+            links[q.root] = Link { parent: p.root.to_u32(), x: dx, y: dy }
+        }
+    }
+    let last: u64 = names.next
+    let k: u64 = 0
+    let x_name: u64 = names.read(b"X\n              ", mut k)
+    aoc.check(x_name < last)
+    let goal: Place = find(mut links, x_name)
+    if goal.root == 0 { return (goal.x.to_i64(), goal.y.to_i64()) }
+
+    let rows: [Row; 512] = [Row { len: 0, x: 0.0, y: 0.0, root: [0u16; 12], coef: [0.0f32; 12] }; 512]
+    let used_rows: u64 = 0
+    let uses: [Uses; 1024] = [Uses { len: 0, row: [0u16; 7] }; 1024]
+    for m in mids[0..count] {
+        let r: Row = Row { len: 0, x: 0.0, y: 0.0, root: [0u16; 12], coef: [0.0f32; 12] }
+        let x: i32 = 0
+        let y: i32 = 0
+        for i in 0..3 {
+            let p: Place = find(mut links, m[i].to_u64())
+            if i == 0 {
+                x -= 2 * p.x
+                y -= 2 * p.y
+                r.add(p.root, 2.0)
+            } else {
+                x += p.x
+                y += p.y
+                r.add(p.root, -1.0)
+            }
+        }
+        r.x = x.to_f64()
+        r.y = y.to_f64()
+        if r.len == 0 { continue }
+        if r.len == 1 && r.root[0].to_u64() == goal.root { return solved(r, goal) }
+        for i in 0..r.len {
+            let u: u64 = r.root[i].to_u64()
+            aoc.check(uses[u].len < 7)
+            let e: u64 = uses[u].len
+            uses[u].row[e] = used_rows.to_u16()
+            uses[u].len = e + 1
+        }
+        rows[used_rows] = r
+        used_rows += 1
+    }
+    for most in 6..2 * TERMS + 1 {
+        for v in 1..last {
+            let used: u64 = uses[v].len
+            if used - 1 > 1 || v == goal.root { continue }
+            let i: u64 = uses[v].row[0].to_u64()
+            if used == 1 {
+                let r: Row = rows[i]
+                for k in 0..r.len { uses[r.root[k].to_u64()].swap_out(i) }
+                continue
+            }
+            let j: u64 = uses[v].row[1].to_u64()
+            if rows[i].len + rows[j].len > most { continue }
+            // the shorter one is folded into the longer
+            if rows[i].len > rows[j].len { std.mem.swap(mut i, mut j) }
+            let p: Row = rows[i]
+            let q: Row = rows[j]
+            let f: f32 = coef_of(q, v) / coef_of(p, v)
+            q.x -= f.to_f64() * p.x
+            q.y -= f.to_f64() * p.y
+            for k in 0..p.len {
+                let w: u64 = p.root[k].to_u64()
+                if w == v { continue }
+                let change: i32 = q.add(w, 0.0 - f * p.coef[k])
+                uses[w].swap_out(i)
+                if change < 0 { uses[w].swap_out(j) }
+                if change > 0 {
+                    let e: u64 = uses[w].len
+                    uses[w].row[e] = j.to_u16()
+                    uses[w].len = e + 1
+                }
+            }
+            q.add(v, 0.0 - coef_of(q, v))
+            uses[v].len = 0
+            rows[j] = q
+            if q.len == 1 && q.root[0].to_u64() == goal.root { return solved(q, goal) }
+        }
+    }
+    aoc.check(false)
+    (0, 0)
+}
+
+@inline
+fn coef_of(r: Row, root: u64) -> f32 {
+    for i in 0..r.len {
+        if r.root[i].to_u64() == root { return r.coef[i] }
+    }
+    0.0
+}
+
+@inline
+fn nearest(x: f64) -> i64 {
+    if x < 0.0 { (x - 0.5).to_i64() } else { (x + 0.5).to_i64() }
+}
+
+@overflow(wrap)
+fn solved(r: Row, goal: Place) -> (i64, i64) {
+    let c: f64 = r.coef[0].to_f64()
+    (nearest(r.x / c) + goal.x.to_i64(), nearest(r.y / c) + goal.y.to_i64())
+}
+
+namespace day07.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => {
+        let p: (i64, i64) = day07.part1(d, n)
+        out.push_i64(p.0)
+        out.push_byte(',')
+        out.push_i64(p.1)
+    } }?
+}
+
+namespace day07.part2
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => {
+        let p: (i64, i64) = day07.part2(d, n)
+        out.push_i64(p.0)
+        out.push_byte(',')
+        out.push_i64(p.1)
+    } }?
+}
