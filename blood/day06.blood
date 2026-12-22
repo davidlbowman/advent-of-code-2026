@@ -1,0 +1,157 @@
+/// Day 6: rebuild a square grid of lights from lists of neighbours.
+///
+/// Each light's (up to 4) neighbours sit in one u64 as 16-bit ids, so their XOR is cheap:
+/// below = XOR(neighbours of u) ^ left ^ right ^ above. Only the first row needs a walk,
+/// from a corner along lights with fewer than four neighbours. Ids go up to 4095 (side 63).
+namespace day06
+
+@inline(always)
+fn xor4(x: u64) -> u64 {
+    let y: u64 = x ^ (x >> 32)
+    (y ^ (y >> 16)) & 0xffff
+}
+
+@inline(always)
+@overflow(wrap)
+fn link(mut adj: [u64], a: u64, b: u64) {
+    adj[a] = (adj[a] << 16) | b
+}
+
+/// Lays the grid out in `ids`, in rows of side + 2 with a 0 at both ends and an empty row 0,
+/// and returns its side. `half`: only the triangle above the middle is needed.
+@inline(always)
+@overflow(wrap)
+fn build(d: [u8], n: u64, half: bool, mut ids: [u16; 4356]) -> u64 {
+    let adj: [u64; 4096] = [0u64; 4096]
+    let at: u64 = 0
+    let left: u64 = 0
+    while at < n {
+        // "a-b,c,d": a is next to b, c and d
+        let id: u64 = short(d, mut at)
+        if d[at - 1] == '-' {
+            left = id
+        } else {
+            link(mut adj, left, id)
+            link(mut adj, id, left)
+        }
+    }
+    let corner: u64 = 1
+    while adj[corner] >> 32 != 0 || adj[corner] >> 16 == 0 { corner += 1 }
+    let side: [u16; 64] = [0u16; 64]
+    side[0] = corner.to_u16()
+    let w: u64 = 1
+    let prev: u64 = corner
+    let here: u64 = adj[corner] & 0xffff
+    loop {
+        side[w] = here.to_u16()
+        w += 1
+        let near: u64 = adj[here]
+        if near >> 32 == 0 { break }
+        let next: u64 = near & 0xffff
+        while next == prev || adj[next] >> 48 != 0 {
+            near = near >> 16
+            next = near & 0xffff
+        }
+        prev = here
+        here = next
+    }
+    let stride: u64 = w + 2
+    for c in 0..w { ids[stride + 1 + c] = side[c] }
+    let rows: u64 = if half { w / 2 } else { w - 1 }
+    for r in 1..rows + 1 {
+        let from: u64 = if half { r + 1 } else { 1 }
+        let to: u64 = if half { w - r } else { w }
+        for c in from..to + 1 {
+            let i: u64 = r * stride + c
+            let near: u64 = xor4(adj[ids[i].to_u64()])
+            ids[i + stride] = near.to_u16() ^ ids[i - 1] ^ ids[i + 1] ^ ids[i - stride]
+        }
+    }
+    w
+}
+
+/// Number of up to 4 digits and the separator after it.
+@inline(always)
+@overflow(wrap)
+fn short(d: [u8], mut at: u64) -> u64 {
+    let word: u32 = std.bytes.load_u32_le(d, at)
+    // separators are below '0'
+    let stop: u32 = ((word & 0x10101010) ^ 0x10101010).trailing_zeros() & 0x38
+    let digits: u32 = word << ((32 - stop) & 31)
+    at += (stop >> 3).to_u64() + 1
+    let x: u32 = (digits & 0x0f0f0f0f) * 2561 >> 8
+    (((x & 0x00ff00ff) * 6553601) >> 16).to_u64()
+}
+
+@overflow(wrap)
+pub fn part1(d: [u8], n: u64) -> u64 {
+    let ids: [u16; 4356] = [0u16; 4356]
+    let w: u64 = build(d, n, true, mut ids)
+    let m: u64 = w / 2 + 1
+    aoc.check(w % 2 == 1)
+    ids[m * (w + 2) + m].to_u64()
+}
+
+/// (row, column) of a light.
+@overflow(wrap)
+fn locate(ids: [u16], w: u64, id: i64) -> (i64, i64) {
+    let i: u64 = 0
+    while ids[i].to_i64() != id { i += 1 }
+    ((i / (w + 2)).to_i64(), (i % (w + 2)).to_i64())
+}
+
+/// Lights 1, 2 and 3 are at `t`; where does light `t[6]` end up?
+@overflow(wrap)
+pub fn part2(d: [u8], n: u64, t: [i64; 7]) -> (i64, i64) {
+    let ids: [u16; 4356] = [0u16; 4356]
+    let w: u64 = build(d, n, false, mut ids)
+    let o: (i64, i64) = locate(ids, w, 1)
+    let a: (i64, i64) = locate(ids, w, 2)
+    let b: (i64, i64) = locate(ids, w, 3)
+    let p: (i64, i64) = locate(ids, w, t[6])
+    let ux: i64 = a.0 - o.0
+    let uy: i64 = a.1 - o.1
+    let vx: i64 = b.0 - o.0
+    let vy: i64 = b.1 - o.1
+    let px: i64 = p.0 - o.0
+    let py: i64 = p.1 - o.1
+    let det: i64 = ux * vy - uy * vx
+    let s: i64 = px * vy - py * vx
+    let r: i64 = ux * py - uy * px
+    let x: i64 = s * (t[2] - t[0]) + r * (t[4] - t[0])
+    let y: i64 = s * (t[3] - t[1]) + r * (t[5] - t[1])
+    aoc.check(det != 0 && x % det == 0 && y % det == 0)
+    (t[0] + x / det, t[1] + y / det)
+}
+
+namespace day06.part1
+
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    aoc.run(std.perf.now_ns()) { d, n, out => out.push_u64(day06.part1(d, n)) }?
+}
+
+namespace day06.part2
+
+/// usage: part2 <input> [x1,y1 x2,y2 x3,y3 target]
+pub fn main() needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    let t: [i64; 7] = [47i64, 30, 29, 59, 56, 35, 2026]
+    if aoc.arg(4) != "" {
+        let k: u64 = 0
+        for i in 1..5 {
+            let text: str = aoc.arg(i)
+            let b: [u8] = text
+            let at: u64 = 0
+            while at < b.len() && k < 7 {
+                t[k] = aoc.number(b, mut at).to_i64()
+                at += 1
+                k += 1
+            }
+        }
+    }
+    aoc.run(std.perf.now_ns()) { d, n, out => {
+        let p: (i64, i64) = day06.part2(d, n, t)
+        out.push_i64(p.0)
+        out.push_byte(',')
+        out.push_i64(p.1)
+    } }?
+}
